@@ -53,25 +53,91 @@ marked valid only when `ReadWriteOp` is set; a target is valid only when
 memory accesses. The exported event rows have no absolute timestamp or loss
 counter.
 
-## Run gate and limits
+## Capture protocol, receipts, and limitations
 
-`--capture` requires explicit core and fixture SHA-256 values, exact CPU
-selection (`NES` or `PCE`), a fresh output path, and one PPU-frame step. The
-host uses a private per-attempt home, disables video/audio/input devices,
-disables previous-frame event fill, validates the held start/end/readback timing
-tuples, bounds events to 200,000 rows, allocates the full 100,000 profiler
-buffer, and caps serialized output at 16 MiB. Output is atomically published;
-errors attempt a `.partial.json` receipt. `CAPTURED_UNQUALIFIED` is not semantic
-qualification. A process watchdog must wrap the executable because native
-calls may block; kill only the isolated host process.
+The host uses MesenCE's notification API. It first observes a fresh
+`CodeBreak(Pause)` before recording the start state. It then submits one
+`Step(PpuFrame)` and waits (30-second in-host timeout) for a subsequent
+`CodeBreak(PpuStep)`. It never calls `Pause()` after requesting the frame step:
+in this revision Pause itself submits a one-instruction step. The stopped
+boolean is only a secondary held-state check after the matching notification.
+The capture records requested/completed state, stop reason, CPU-cycle progress,
+and end/readback boundary equality. An external watchdog is still mandatory;
+native calls may block outside the host's notification wait.
 
-`--validate-core` verifies AMD64 PE identity, the caller-pinned core digest,
-required exports, and managed ABI layout without initializing the emulator.
+The reported CPU cycle counter comes from `GetCpuState`; master clock and rate
+come from `TimingInfo` and retain separate fields. NES scanline/cycle/frame come
+from `NesPpuState`; PCE primary VDC scanline/HClock/frame come from
+`PceVideoState`. `TimingInfo` scanline count, first scanline, and cycles per
+scanline are explicitly geometry, not current raster phase. CPU, PPU and timing
+reads are sequential and are **not an atomic multi-device snapshot**. PCE
+SuperGrafx VDC2 phase is not separately read. Capture starts only after the
+debugger has been initialized and a Pause break observed; activity before that
+point is unknown and is not included in claimed coverage.
 
-Fixture execution remains conditional on separate owner authorization and was
-**NOT RUN** for this assignment. The `--capture` path is source-only at this
-stage: initial debugger-held state, `Step(PpuFrame)` behavior, event-counter
-stability, and shutdown duration require that later authorized smoke.
+The event filter is recorded: every NES category (22) or PCE category (30) is
+enabled, previous-frame fill is disabled, and PCE SGX selection is `Both`.
+Reported/capacity/copied event counts are recorded before incomplete-copy
+rejection. Profiler count is likewise retained before bounds checks. DMA
+configuration is explicitly mapped to JSON properties; invalid zero-filled
+memory operations remain guarded by their native validity flags.
+
+Inputs are copied to a unique `<output>.inputs` directory, marked read-only and
+hashed before/after. The capture records requested/staged core and fixture
+digests, host assembly/apphost, `.deps.json`, runtime config, Windows native
+dependency digests, runtime/OS, and explicit filter configuration. Read-only
+attributes are not a security boundary: a privileged or concurrent external
+writer can still modify files between checks. Outputs include the capture or
+`.partial.json`, a post-cleanup `.host-run.json`, and the external
+`.watchdog.json` with observed process exit code. Cleanup exceptions are not
+swallowed; a capture file alone is not proof of successful shutdown. Output
+quota is 16 MiB and event capacity is 200,000 rows. `CAPTURED_UNQUALIFIED` does
+not imply semantic qualification or complete event coverage.
+
+### Exact authorized smoke procedure (not run)
+
+1. Obtain explicit owner authorization for the exact original **synthetic**
+   NES or PCE fixture and retain its expected SHA-256. Do not use commercial
+   ROMs.
+2. Build the standalone host and use the already validated pinned
+   `MesenCore.dll`; verify its digest with `--validate-core`. Do not rebuild the
+   core unless one of its inputs changes.
+3. Hash the host apphost, assembly, `.deps.json`, `.runtimeconfig.json`, core,
+   and approved fixture. Choose a fresh output path on an isolated local volume.
+4. From PowerShell 7, invoke the wrapper below with those exact hashes and
+   `-TimeoutSeconds 120`. The wrapper enforces identities, launches one host,
+   kills only that process tree at timeout, and writes stdout/stderr and an
+   observed process receipt. Review host cleanup status separately.
+
+```powershell
+$app = (Resolve-Path .\tools\MesenNativeCapture\bin\Release\net9.0\win-x64\MesenNativeCapture.exe).Path
+$assembly = [IO.Path]::ChangeExtension($app, '.dll')
+$deps = [IO.Path]::ChangeExtension($assembly, '.deps.json')
+$runtime = [IO.Path]::ChangeExtension($assembly, '.runtimeconfig.json')
+$core = (Resolve-Path .\bin\win-x64\Release\MesenCore.dll).Path
+$fixture = (Resolve-Path $env:MESENCE_APPROVED_FIXTURE).Path
+$fixtureSha256 = $env:MESENCE_APPROVED_FIXTURE_SHA256
+if (-not $fixtureSha256) { throw 'Set the owner-authorized fixture SHA-256' }
+if ((Get-FileHash $fixture -Algorithm SHA256).Hash -ne $fixtureSha256.ToUpperInvariant()) { throw 'Authorized fixture hash mismatch' }
+$coreSha256 = 'E5C6F79F8B7F4A3A5818A2AE572B25412C2E3558217B9B26E405C39517CA1997'
+if ((Get-FileHash $core -Algorithm SHA256).Hash -ne $coreSha256) { throw 'Pinned core hash mismatch' }
+$attempt = Join-Path $env:TEMP ("MesenCapture-" + [guid]::NewGuid().ToString('N'))
+$out = Join-Path $attempt 'capture.json'
+.\tools\MesenNativeCapture\run-capture-watchdog.ps1 `
+  -HostExe $app `
+  -HostSha256 (Get-FileHash $app -Algorithm SHA256).Hash `
+  -AssemblySha256 (Get-FileHash $assembly -Algorithm SHA256).Hash `
+  -DepsSha256 (Get-FileHash $deps -Algorithm SHA256).Hash `
+  -RuntimeConfigSha256 (Get-FileHash $runtime -Algorithm SHA256).Hash `
+  -CoreDll $core -CoreSha256 $coreSha256 `
+  -Cpu PCE -OriginalFixture $fixture `
+  -FixtureSha256 $fixtureSha256 `
+  -OutputJson $out -TimeoutSeconds 120
+```
+
+The `--capture` path and watchdog were not run for this correction; no owner
+fixture authorization was provided. The procedure is a qualification handoff,
+not a claim that native lifecycle behavior has been smoke-tested.
 
 MesenCE is GPL-3.0. Keep its notices and provide Corresponding Source and
 license terms as required before distributing linked binaries or modified

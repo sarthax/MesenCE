@@ -8,6 +8,7 @@ internal enum MemoryOperationType : int { Read, Write, ExecOpCode, ExecOperand, 
 internal enum DebugEventType : int { Register, Nmi, Irq, Breakpoint, BgColorChange, SpriteZeroHit, DmcDmaRead, DmaRead }
 internal enum StackFrameFlags : int { None = 0 }
 internal enum PceEventViewerSgxFilter : int { Both, Vdc1, Vdc2 }
+internal enum BreakSource : int { Unspecified = -1, Breakpoint, Pause, CpuStep, PpuStep }
 [Flags] internal enum EventFlags : int
 {
     PreviousFrame = 1, RegFirstWrite = 2, RegSecondWrite = 4,
@@ -97,6 +98,24 @@ internal struct TimingInfo
     public uint CycleCount;
 }
 
+[StructLayout(LayoutKind.Sequential, Pack = 8)]
+internal struct NesPpuStatePrefix
+{
+    public byte Status0, Status1, Status2;
+    public byte Mask0, Mask1, Mask2, Mask3, Mask4, Mask5, Mask6, Mask7;
+    public ushort BackgroundPatternAddress, SpritePatternAddress;
+    public byte VerticalWrite, LargeSprites, SecondaryPpu, NmiOnVerticalBlank;
+    public int Scanline;
+    public uint Cycle, FrameCount;
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 8)]
+internal struct PceVdcStatePrefix
+{
+    public uint FrameCount;
+    public ushort HorizontalClock, Scanline;
+}
+
 internal static class AbiLayout
 {
     internal const int ProfilerCapacity = 100_000;
@@ -112,6 +131,8 @@ internal static class AbiLayout
         CheckSize<NesEventViewerConfig>(180);
         CheckSize<PceEventViewerConfig>(248);
         CheckSize<TimingInfo>(40);
+        CheckSize<NesPpuStatePrefix>(32);
+        CheckSize<PceVdcStatePrefix>(8);
         CheckOffset<DebugEventInfo>(nameof(DebugEventInfo.Type), 16);
         CheckOffset<DebugEventInfo>(nameof(DebugEventInfo.ProgramCounter), 20);
         CheckOffset<DebugEventInfo>(nameof(DebugEventInfo.Scanline), 24);
@@ -123,6 +144,11 @@ internal static class AbiLayout
         CheckOffset<NesEventViewerConfig>(nameof(NesEventViewerConfig.ShowPreviousFrameEvents), 176);
         CheckOffset<PceEventViewerConfig>(nameof(PceEventViewerConfig.SuperGrafxFilter), 240);
         CheckOffset<PceEventViewerConfig>(nameof(PceEventViewerConfig.ShowPreviousFrameEvents), 244);
+        CheckOffset<NesPpuStatePrefix>(nameof(NesPpuStatePrefix.Scanline), 20);
+        CheckOffset<NesPpuStatePrefix>(nameof(NesPpuStatePrefix.Cycle), 24);
+        CheckOffset<NesPpuStatePrefix>(nameof(NesPpuStatePrefix.FrameCount), 28);
+        CheckOffset<PceVdcStatePrefix>(nameof(PceVdcStatePrefix.HorizontalClock), 4);
+        CheckOffset<PceVdcStatePrefix>(nameof(PceVdcStatePrefix.Scanline), 6);
     }
 
     internal static void CheckSize<T>(int expected) where T : struct
@@ -141,6 +167,8 @@ internal static class AbiLayout
 internal static class Native
 {
     private const string Dll = "MesenCore.dll";
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    internal delegate void NotificationCallback(int type, IntPtr parameter);
 
     [DllImport(Dll, CallingConvention = CallingConvention.StdCall)] internal static extern void InitializeEmu(
         [MarshalAs(UnmanagedType.LPUTF8Str)] string homeFolder, IntPtr windowHandle, IntPtr viewerHandle,
@@ -163,6 +191,10 @@ internal static class Native
     [DllImport(Dll, CallingConvention = CallingConvention.StdCall)] internal static extern void Release();
     [DllImport(Dll, CallingConvention = CallingConvention.StdCall)] internal static extern TimingInfo GetTimingInfo(CpuType cpuType);
     [DllImport(Dll, CallingConvention = CallingConvention.StdCall)] internal static extern uint GetProgramCounter(CpuType cpuType, [MarshalAs(UnmanagedType.I1)] bool getInstPc);
+    [DllImport(Dll, CallingConvention = CallingConvention.StdCall)] internal static extern void GetCpuState(IntPtr state, CpuType cpuType);
+    [DllImport(Dll, CallingConvention = CallingConvention.StdCall)] internal static extern void GetPpuState(IntPtr state, CpuType cpuType);
+    [DllImport(Dll, CallingConvention = CallingConvention.StdCall)] internal static extern IntPtr RegisterNotificationCallback(NotificationCallback callback);
+    [DllImport(Dll, CallingConvention = CallingConvention.StdCall)] internal static extern void UnregisterNotificationCallback(IntPtr listener);
     [DllImport(Dll, CallingConvention = CallingConvention.StdCall)] internal static extern void SetEventViewerConfig(CpuType cpuType, ref NesEventViewerConfig config);
     [DllImport(Dll, CallingConvention = CallingConvention.StdCall, EntryPoint = "SetEventViewerConfig")] internal static extern void SetPceEventViewerConfig(CpuType cpuType, ref PceEventViewerConfig config);
     [DllImport(Dll, CallingConvention = CallingConvention.StdCall)] internal static extern uint TakeEventSnapshot(CpuType cpuType, [MarshalAs(UnmanagedType.I1)] bool forAutoRefresh);

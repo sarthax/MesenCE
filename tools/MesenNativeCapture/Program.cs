@@ -1,8 +1,10 @@
 using System.Runtime.InteropServices;
 using System.Reflection;
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Collections.Concurrent;
 
 namespace MesenNativeCapture;
 
@@ -10,42 +12,138 @@ internal static class Program
 {
     private const string SourceCommit = "775651628f7c7339f22200746d80114ca6ba0deb";
     private const int PpuFrameStep = 6; // Core/Debugger/DebugTypes.h: StepType::PpuFrame
-    private const int MaximumFrames = 120;
+    private const int MaximumFrames = 1;
+    private static readonly TimeSpan BreakTimeout = TimeSpan.FromSeconds(30);
     private const long MaximumOutputBytes = 16 * 1024 * 1024;
     private const uint ReadWriteValidFlag = (uint)EventFlags.ReadWriteOp;
     private const uint TargetValidFlag = (uint)EventFlags.WithTargetMemory;
     private static IntPtr _core;
     private static bool _emulatorInitialized;
+    private static IntPtr _listener;
+    private static Native.NotificationCallback? _notificationCallback;
+    private static NotificationInbox? _inbox;
+    private static Dictionary<string, NativeDependencyIdentity> _nativeDependencyIdentities = [];
+    private static string? _capturePath;
+    private static string _captureStatus = "NOT_STARTED";
+    private static string? _captureError;
+    private static int _captureExitCode;
+    private static readonly List<string> CleanupErrors = [];
+    private static readonly string[] NativeWindowsDependencies =
+    [
+        "KERNEL32.dll", "WS2_32.dll", "DSOUND.dll", "dxgi.dll", "DINPUT8.dll",
+        "XINPUT9_1_0.dll", "d3d11.dll", "D3DCOMPILER_47.dll", "WINMM.dll",
+        "USER32.dll", "ole32.dll", "OLEAUT32.dll"
+    ];
 
     private static int Main(string[] args)
     {
+        int exitCode = 0;
+        bool captureRequested = args.Length == 7 && args[0] == "--capture";
+        if (captureRequested) _capturePath = Path.GetFullPath(args[6]);
         try
         {
-            if (args.Length == 1 && args[0] == "--self-test") return SelfTest();
-            if (args.Length == 3 && args[0] == "--validate-core")
-                return ValidateCore(args[1], args[2]);
-            if (args.Length == 7 && args[0] == "--capture")
-                return Capture(args[1], args[2], args[3], args[4], args[5], args[6]);
-            Console.Error.WriteLine("Usage: MesenNativeCapture --self-test");
-            Console.Error.WriteLine("   or: MesenNativeCapture --validate-core <core.dll> <core-sha256>");
-            Console.Error.WriteLine("   or: MesenNativeCapture --capture <core.dll> <core-sha256> <NES|PCE> <fixture> <fixture-sha256> <output.json>");
-            return 2;
+            if (args.Length == 1 && args[0] == "--self-test") exitCode = SelfTest();
+            else if (args.Length == 3 && args[0] == "--validate-core") exitCode = ValidateCore(args[1], args[2]);
+            else if (captureRequested) exitCode = Capture(args[1], args[2], args[3], args[4], args[5], args[6]);
+            else
+            {
+                Console.Error.WriteLine("Usage: MesenNativeCapture --self-test");
+                Console.Error.WriteLine("   or: MesenNativeCapture --validate-core <core.dll> <core-sha256>");
+                Console.Error.WriteLine("   or: MesenNativeCapture --capture <core.dll> <core-sha256> <NES|PCE> <fixture> <fixture-sha256> <output.json>");
+                exitCode = 2;
+            }
         }
         catch (Exception ex)
         {
+            _captureStatus = "ERROR";
+            _captureError = ex.GetType().Name + ": " + ex.Message;
+            _captureExitCode = 1;
             Console.Error.WriteLine($"{ex.GetType().Name}: {ex.Message}");
-            return 1;
+            exitCode = 1;
         }
         finally
         {
-            if (_emulatorInitialized)
-            {
-                try { Native.ReleaseDebugger(); } catch { }
-                try { Native.Stop(); } catch { }
-                try { Native.Release(); } catch { }
-            }
-            if (_core != IntPtr.Zero) NativeLibrary.Free(_core);
+            Cleanup();
         }
+        if (captureRequested && _capturePath is not null)
+        {
+            if (CleanupErrors.Count > 0 && exitCode == 0) exitCode = 4;
+            try
+            {
+                var receipt = new HostRunReceipt
+                {
+                    capturePath = _capturePath,
+                    captureSha256 = File.Exists(_capturePath) ? Hash(File.ReadAllBytes(_capturePath)) : "NOT_PUBLISHED",
+                    partialCaptureSha256 = File.Exists(_capturePath + ".partial.json") ? Hash(File.ReadAllBytes(_capturePath + ".partial.json")) : "NOT_PUBLISHED",
+                    captureStatus = _captureStatus,
+                    captureError = _captureError,
+                    hostReturnCode = exitCode,
+                    cleanupOutcome = CleanupErrors.Count == 0 ? "PASS" : "FAILED",
+                    cleanupErrors = [.. CleanupErrors],
+                    operatingSystem = RuntimeInformation.OSDescription,
+                    runtime = RuntimeInformation.FrameworkDescription,
+                    hostAssemblySha256 = Hash(File.ReadAllBytes(Assembly.GetExecutingAssembly().Location)),
+                    depsJsonSha256 = HashOptional(Path.ChangeExtension(Assembly.GetExecutingAssembly().Location, ".deps.json")),
+                    runtimeConfigSha256 = HashOptional(Path.ChangeExtension(Assembly.GetExecutingAssembly().Location, ".runtimeconfig.json")),
+                    appHostSha256 = HashOptional(Path.Combine(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location)!, "MesenNativeCapture.exe")),
+                    nativeDependencies = _nativeDependencyIdentities
+                };
+                WriteAtomic(_capturePath + ".host-run.json", JsonBytes(receipt));
+            }
+            catch (Exception ex)
+            {
+                CleanupErrors.Add("run-receipt: " + ex.Message);
+                exitCode = exitCode == 0 ? 4 : exitCode;
+                Console.Error.WriteLine("Failed to publish host-run receipt: " + ex.Message);
+            }
+        }
+        if (CleanupErrors.Count > 0 && exitCode == 0) exitCode = 4;
+        return exitCode;
+    }
+
+    private static void Cleanup()
+    {
+        if (_listener != IntPtr.Zero)
+        {
+            try { Native.UnregisterNotificationCallback(_listener); }
+            catch (Exception ex) { CleanupErrors.Add("unregister-listener: " + ex.Message); }
+            _listener = IntPtr.Zero;
+        }
+        _inbox?.Dispose();
+        _inbox = null;
+        if (_emulatorInitialized)
+        {
+            try { Native.ReleaseDebugger(); }
+            catch (Exception ex) { CleanupErrors.Add("release-debugger: " + ex.Message); }
+            try { Native.Stop(); }
+            catch (Exception ex) { CleanupErrors.Add("stop: " + ex.Message); }
+            try { Native.Release(); }
+            catch (Exception ex) { CleanupErrors.Add("release: " + ex.Message); }
+            _emulatorInitialized = false;
+        }
+        if (_core != IntPtr.Zero)
+        {
+            try { NativeLibrary.Free(_core); }
+            catch (Exception ex) { CleanupErrors.Add("free-core: " + ex.Message); }
+            _core = IntPtr.Zero;
+        }
+    }
+
+    private static string HashOptional(string path) => File.Exists(path) ? Hash(File.ReadAllBytes(path)) : "UNAVAILABLE";
+
+    private static Dictionary<string, NativeDependencyIdentity> GetLoadedNativeDependencyIdentities()
+    {
+        using Process process = Process.GetCurrentProcess();
+        ProcessModule[] modules = process.Modules.Cast<ProcessModule>().ToArray();
+        var identities = new Dictionary<string, NativeDependencyIdentity>(StringComparer.OrdinalIgnoreCase);
+        foreach (string name in NativeWindowsDependencies)
+        {
+            ProcessModule? module = modules.FirstOrDefault(m => string.Equals(m.ModuleName, name, StringComparison.OrdinalIgnoreCase));
+            if (module is null || !File.Exists(module.FileName))
+                throw new FileNotFoundException($"Expected loaded native dependency was not observable: {name}");
+            identities.Add(name, new NativeDependencyIdentity(Path.GetFullPath(module.FileName), Hash(File.ReadAllBytes(module.FileName))));
+        }
+        return identities;
     }
 
     private static int SelfTest()
@@ -58,9 +156,23 @@ internal static class Program
         Rejects(() => ValidateBounds(121), "excessive execution bound");
         Rejects(() => ValidateEventCopy(5, 4, 8), "incomplete event copy");
         Rejects(() => ValidateProfilerCount(100_001), "profiler count over native capacity");
-        Rejects(() => ValidateBoundary(new Boundary(1, 2, 3, 4, 5, 6, 7), new Boundary(1, 2, 3, 4, 5, 6, 8)), "unstable held boundary");
+        var countReceipt = new CaptureDocument();
+        Rejects(() => ValidateAndRecordEventCopy(countReceipt, 9, 4, 8), "incomplete event copy receipt");
+        if (countReceipt.filteredEventCount != 9 || countReceipt.copiedEventCount != 4 || countReceipt.eventCapacity != 8)
+            throw new InvalidOperationException("Incomplete event counts were not preserved before rejection");
+        Rejects(() => ValidateAndRecordProfilerCount(countReceipt, 100_001), "profiler cap receipt");
+        if (countReceipt.profilerCount != 100_001)
+            throw new InvalidOperationException("Profiler count was not preserved before rejection");
+        Rejects(() => ValidateBoundary(
+            new Boundary(1, 2, 3, 3, 4, 5, true, 6, 7, 8, 9, 10, true),
+            new Boundary(1, 2, 3, 3, 4, 5, true, 6, 7, 8, 9, 11, true)), "unstable held boundary");
+        Rejects(() => RequireStopNotice(null, BreakSource.PpuStep, true), "stale stopped boolean without completion notification");
+        Rejects(() => RequireStopNotice(new BreakNotice(BreakSource.CpuStep), BreakSource.PpuStep, true), "wrong stop reason");
+        RequireStopNotice(new BreakNotice(BreakSource.PpuStep), BreakSource.PpuStep, true);
         Rejects(() => EnsureExports(name => name != "GetProfilerData"), "missing native export");
         Rejects(() => AbiLayout.CheckSize<ProfiledFunction>(55), "managed/native layout mismatch");
+        VerifyDmaJsonRoundTrip();
+        VerifyPartialOutputMetadata();
         string temp = Path.Combine(Path.GetTempPath(), "mesence-selftest-" + Guid.NewGuid().ToString("N"), "out.json");
         WriteAtomic(temp, "{}"u8.ToArray());
         if (File.ReadAllText(temp) != "{}") throw new InvalidOperationException("Atomic output publication content mismatch");
@@ -68,7 +180,7 @@ internal static class Program
         Directory.Delete(Path.GetDirectoryName(temp)!, true);
         if (JsonBytes(new { data = new string('x', (int)MaximumOutputBytes) }).Length <= MaximumOutputBytes)
             throw new InvalidOperationException("Output quota negative fixture did not exceed the cap");
-        Console.WriteLine("SELF_TEST_PASS: ABI layouts, identity rejection, CPU/bounds, export absence, incomplete copy, profiler capacity, output cap, atomic publication and overwrite refusal");
+        Console.WriteLine("SELF_TEST_PASS: ABI layouts, identity rejection, lifecycle stop reasons, DMA JSON round-trip, partial metadata/output cap, CPU/bounds, export absence, incomplete copy, profiler capacity, atomic publication and overwrite refusal");
         return 0;
     }
 
@@ -81,6 +193,7 @@ internal static class Program
         string actual = Hash(File.ReadAllBytes(path));
         VerifyHash(actual, expectedHash);
         _core = NativeLibrary.Load(path);
+        _nativeDependencyIdentities = GetLoadedNativeDependencyIdentities();
         EnsureExports(name => NativeLibrary.TryGetExport(_core, name, out _));
         Console.WriteLine(JsonSerializer.Serialize(new
         {
@@ -89,6 +202,7 @@ internal static class Program
             sourceCommit = SourceCommit,
             architecture = "AMD64",
             coreSha256 = actual,
+            nativeDependencies = _nativeDependencyIdentities,
             abi = new
             {
                 debugEventInfo = Marshal.SizeOf<DebugEventInfo>(),
@@ -117,10 +231,24 @@ internal static class Program
         VerifyHash(Hash(File.ReadAllBytes(fixture)), expectedFixtureHash);
         EnsureFreshOutputPath(output);
 
+        string staged = output + ".inputs";
+        if (Directory.Exists(staged)) throw new IOException("Staged input directory already exists; use a fresh attempt destination");
         string home = output + ".home";
         if (Directory.Exists(home)) throw new IOException("Attempt home directory already exists; use a fresh attempt destination");
+        Directory.CreateDirectory(staged);
         Directory.CreateDirectory(home);
-        _core = NativeLibrary.Load(core);
+        string stagedCore = Path.Combine(staged, "MesenCore.dll");
+        string stagedFixture = Path.Combine(staged, Path.GetFileName(fixture));
+        File.Copy(core, stagedCore, false);
+        File.Copy(fixture, stagedFixture, false);
+        File.SetAttributes(stagedCore, File.GetAttributes(stagedCore) | FileAttributes.ReadOnly);
+        File.SetAttributes(stagedFixture, File.GetAttributes(stagedFixture) | FileAttributes.ReadOnly);
+        string stagedCoreHash = Hash(File.ReadAllBytes(stagedCore));
+        string stagedFixtureHash = Hash(File.ReadAllBytes(stagedFixture));
+        VerifyHash(stagedCoreHash, expectedCoreHash);
+        VerifyHash(stagedFixtureHash, expectedFixtureHash);
+        _core = NativeLibrary.Load(stagedCore);
+        _nativeDependencyIdentities = GetLoadedNativeDependencyIdentities();
         EnsureExports(name => NativeLibrary.TryGetExport(_core, name, out _));
         NativeLibrary.SetDllImportResolver(typeof(Native).Assembly, (_, _, _) => _core);
 
@@ -133,6 +261,22 @@ internal static class Program
             cpu = cpu.ToString(),
             frameLimit = 1,
             producerSha256 = Hash(File.ReadAllBytes(Assembly.GetExecutingAssembly().Location)),
+            depsJsonSha256 = HashOptional(Path.ChangeExtension(Assembly.GetExecutingAssembly().Location, ".deps.json")),
+            runtimeConfigSha256 = HashOptional(Path.ChangeExtension(Assembly.GetExecutingAssembly().Location, ".runtimeconfig.json")),
+            appHostSha256 = HashOptional(Path.Combine(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location)!, "MesenNativeCapture.exe")),
+            nativeDependencies = _nativeDependencyIdentities,
+            requestedCoreSha256 = expectedCoreHash.ToUpperInvariant(),
+            stagedCoreSha256 = stagedCoreHash,
+            requestedFixtureSha256 = expectedFixtureHash.ToUpperInvariant(),
+            stagedFixtureSha256 = stagedFixtureHash,
+            stagedCorePath = stagedCore,
+            stagedFixturePath = stagedFixture,
+            startupCoverage = "NOT_OBSERVED_BEFORE_DEBUGGER_INITIALIZATION",
+            eventFilter = cpu == CpuType.Nes
+                ? "NES: all 22 categories visible; ShowPreviousFrameEvents=false; ShowNtscBorders=false"
+                : "PCE: all 30 categories visible; SuperGrafxFilter=Both; ShowPreviousFrameEvents=false",
+            stagingLimitations = "Core and fixture are copied to a unique attempt directory, marked read-only, and hashed before/after. A privileged or concurrent external writer can still alter staged inputs; hashes detect only changes observed at the checks.",
+            observationAtomicity = "CPU state, PPU state, and timing observations are sequential; no atomic multi-device snapshot is claimed.",
             rows = [],
             profiler = []
         };
@@ -142,30 +286,47 @@ internal static class Program
             Native.InitializeEmu(home, IntPtr.Zero, IntPtr.Zero, false, true, true, true);
             _emulatorInitialized = true;
             Native.InitDll();
-            if (!Native.LoadRom(fixture, IntPtr.Zero)) throw new InvalidDataException("MesenCE LoadRom rejected the pinned fixture");
+            NotificationInbox inbox = new();
+            _inbox = inbox;
+            _notificationCallback = inbox.Callback;
+            _listener = Native.RegisterNotificationCallback(_notificationCallback);
+            if (_listener == IntPtr.Zero) throw new InvalidOperationException("Native notification listener registration failed");
+            if (!Native.LoadRom(stagedFixture, IntPtr.Zero)) throw new InvalidDataException("MesenCE LoadRom rejected the staged fixture");
             Native.InitializeDebugger();
             ConfigureEvents(cpu);
-            Native.Pause();
-            if (!Native.IsExecutionStopped()) throw new InvalidOperationException("Debugger did not report a held start boundary");
+            BreakNotice? startupNotice = inbox.Wait(TimeSpan.FromMilliseconds(250));
+            if (startupNotice is null)
+            {
+                inbox.Clear();
+                Native.Pause();
+                startupNotice = inbox.Wait(BreakTimeout);
+            }
+            RequireStopNotice(startupNotice, BreakSource.Pause, Native.IsExecutionStopped());
 
-            TimingInfo start = Native.GetTimingInfo(cpu);
-            partial.start = Boundary.From(start, Native.GetProgramCounter(cpu, false));
+            partial.startStopReason = startupNotice!.Source.ToString();
+            partial.start = ObserveBoundary(cpu);
             Native.ResetProfiler(cpu);
+            inbox.Clear();
+            partial.stepRequested = true;
             Native.Step(cpu, 1, PpuFrameStep);
-            Native.Pause();
-            if (!Native.IsExecutionStopped()) throw new InvalidOperationException("Debugger did not report a held end boundary");
+            BreakNotice? completion = inbox.Wait(BreakTimeout);
+            partial.completionReason = completion?.Source.ToString() ?? "TIMEOUT";
+            RequireStopNotice(completion, BreakSource.PpuStep, Native.IsExecutionStopped());
+            partial.stepCompleted = true;
 
-            TimingInfo before = Native.GetTimingInfo(cpu);
-            partial.end = Boundary.From(before, Native.GetProgramCounter(cpu, false));
+            partial.end = ObserveBoundary(cpu);
             uint snapshotLines = Native.TakeEventSnapshot(cpu, false);
+            partial.snapshotScanlineCount = snapshotLines;
             uint reported = Native.GetDebugEventCount(cpu);
+            partial.filteredEventCount = reported;
             uint eventCapacity = Math.Min(reported, (uint)AbiLayout.MaxEventCapacity);
+            partial.eventCapacity = eventCapacity;
             IntPtr eventMemory = Marshal.AllocHGlobal(checked((int)eventCapacity * Marshal.SizeOf<DebugEventInfo>()));
             uint copied = eventCapacity;
             try
             {
                 if (eventCapacity > 0) Native.GetDebugEvents(cpu, eventMemory, ref copied);
-                ValidateEventCopy(reported, copied, eventCapacity);
+                ValidateAndRecordEventCopy(partial, reported, copied, eventCapacity);
                 for (uint i = 0; i < copied; i++)
                     partial.rows.Add(SerializeEvent(Marshal.PtrToStructure<DebugEventInfo>(eventMemory + checked((int)i * Marshal.SizeOf<DebugEventInfo>()))));
             }
@@ -176,61 +337,52 @@ internal static class Program
             try
             {
                 Native.GetProfilerData(cpu, profilerMemory, ref functionCount);
-                ValidateProfilerCount(functionCount);
+                ValidateAndRecordProfilerCount(partial, functionCount);
                 for (uint i = 0; i < functionCount; i++)
                     partial.profiler.Add(SerializeProfile(Marshal.PtrToStructure<ProfiledFunction>(profilerMemory + checked((int)i * Marshal.SizeOf<ProfiledFunction>()))));
             }
             finally { Marshal.FreeHGlobal(profilerMemory); }
 
-            TimingInfo after = Native.GetTimingInfo(cpu);
-            partial.after = Boundary.From(after, Native.GetProgramCounter(cpu, false));
-            partial.snapshotScanlineCount = snapshotLines;
-            partial.filteredEventCount = reported;
-            partial.copiedEventCount = copied;
-            partial.profilerCount = functionCount;
+            partial.after = ObserveBoundary(cpu);
             partial.status = reported > eventCapacity || copied != reported || functionCount == AbiLayout.ProfilerCapacity
                 ? "PARTIAL_OR_CAP_REACHED"
                 : "CAPTURED_UNQUALIFIED";
             partial.boundaryStable = partial.end is not null && partial.end.Equals(partial.after);
             partial.executionProgressed = partial.start is not null && partial.end is not null &&
-                (partial.start.rawMasterClock != partial.end.rawMasterClock || partial.start.frameCount != partial.end.frameCount);
-            partial.coverageNote = "One PPU-frame step request; no complete-frame, event-loss, DMA-completion, or profiler-accounting qualification is implied.";
+                (partial.start.actualCpuCycleCount != partial.end.actualCpuCycleCount ||
+                 partial.start.masterClock != partial.end.masterClock ||
+                 partial.start.frameIdentity != partial.end.frameIdentity);
+            partial.coverageNote = "Capture begins after debugger initialization and an observed Pause CodeBreak; pre-debugger startup coverage is unknown. One PpuFrame request is not proof of full-raster or semantic completeness.";
             if (!partial.boundaryStable) partial.status = "PARTIAL_UNSTABLE_BOUNDARY";
             else if (!partial.executionProgressed) partial.status = "PARTIAL_NO_PROGRESS";
 
-            byte[] json = JsonBytes(partial);
-            if (json.LongLength > MaximumOutputBytes)
-            {
-                partial.status = "PARTIAL_OUTPUT_CAP";
-                partial.rows.Clear();
-                partial.profiler.Clear();
-                partial.error = "Raw rows omitted because serialized evidence exceeded the 16 MiB cap.";
-                WriteAtomic(output + ".partial.json", JsonBytes(partial));
-                return 3;
-            }
-            WriteAtomic(output, json);
-            Console.WriteLine($"status={partial.status} events={copied}/{reported} profiler={functionCount}/{AbiLayout.ProfilerCapacity} output={output}");
-            return partial.status == "CAPTURED_UNQUALIFIED" ? 0 : 3;
+            VerifyHash(Hash(File.ReadAllBytes(stagedCore)), expectedCoreHash);
+            VerifyHash(Hash(File.ReadAllBytes(stagedFixture)), expectedFixtureHash);
+            partial.stagedInputsStable = true;
+            byte[] json = BuildPartialEvidence(partial);
+            bool partialOnly = partial.status == "PARTIAL_OUTPUT_CAP";
+            WriteAtomic(partialOnly ? output + ".partial.json" : output, json);
+            _captureStatus = partial.status;
+            _captureExitCode = partial.status == "CAPTURED_UNQUALIFIED" ? 0 : 3;
+            Console.Error.WriteLine($"status={partial.status} events={copied}/{reported} profiler={functionCount}/{AbiLayout.ProfilerCapacity} output={output}");
+            return _captureExitCode;
         }
         catch (Exception ex)
         {
             partial.status = "PARTIAL_ERROR";
             partial.error = ex.GetType().Name + ": " + ex.Message;
+            _captureStatus = partial.status;
+            _captureError = partial.error;
+            _captureExitCode = 3;
             try
             {
-                byte[] json = JsonBytes(partial);
-                if (json.LongLength > MaximumOutputBytes)
-                {
-                    partial.rows.Clear();
-                    partial.profiler.Clear();
-                    partial.status = "PARTIAL_OUTPUT_CAP";
-                    partial.error = "Raw rows omitted because serialized evidence exceeded the 16 MiB cap.";
-                    json = JsonBytes(partial);
-                }
+                byte[] json = BuildPartialEvidence(partial);
                 if (json.LongLength <= MaximumOutputBytes) WriteAtomic(output + ".partial.json", json);
+                _captureStatus = partial.status;
             }
-            catch { }
-            throw;
+            catch (Exception writeError) { _captureError += "; partial receipt write failed: " + writeError.Message; }
+            Console.Error.WriteLine($"partial status={partial.status}: {partial.error}");
+            return 3;
         }
     }
 
@@ -280,7 +432,7 @@ internal static class Program
         registerId = e.RegisterId,
         breakpointId = e.BreakpointId,
         dmaChannel = e.DmaChannel,
-        dmaChannelConfig = e.DmaChannelInfo,
+        dmaChannelConfig = DmaChannelJson.From(e.DmaChannelInfo),
         color = e.Color
     };
 
@@ -295,6 +447,59 @@ internal static class Program
         memoryType = (int)p.Address.Type,
         flags = (int)p.Flags
     };
+
+    private static Boundary ObserveBoundary(CpuType cpu)
+    {
+        IntPtr cpuState = Marshal.AllocHGlobal(4096);
+        IntPtr ppuState = Marshal.AllocHGlobal(4096);
+        try
+        {
+            for (int i = 0; i < 4096; i += sizeof(long)) Marshal.WriteInt64(cpuState, i, 0);
+            for (int i = 0; i < 4096; i += sizeof(long)) Marshal.WriteInt64(ppuState, i, 0);
+            TimingInfo timingBefore = Native.GetTimingInfo(cpu);
+            Native.GetCpuState(cpuState, cpu);
+            Native.GetPpuState(ppuState, cpu);
+            TimingInfo timingAfter = Native.GetTimingInfo(cpu);
+
+            ulong cpuCycles = unchecked((ulong)Marshal.ReadInt64(cpuState, 0));
+            uint programCounter = unchecked((uint)Marshal.ReadInt32(cpuState, 8));
+            uint frame;
+            int scanline;
+            uint horizontal;
+            if (cpu == CpuType.Nes)
+            {
+                frame = unchecked((uint)Marshal.ReadInt32(ppuState, 28));
+                scanline = Marshal.ReadInt32(ppuState, 20);
+                horizontal = unchecked((uint)Marshal.ReadInt32(ppuState, 24));
+            }
+            else
+            {
+                frame = unchecked((uint)Marshal.ReadInt32(ppuState, 0));
+                horizontal = unchecked((ushort)Marshal.ReadInt16(ppuState, 4));
+                scanline = unchecked((ushort)Marshal.ReadInt16(ppuState, 6));
+            }
+
+            return new Boundary(
+                programCounter,
+                cpuCycles,
+                timingBefore.MasterClock,
+                timingAfter.MasterClock,
+                timingAfter.MasterClockRate,
+                frame,
+                true,
+                scanline,
+                horizontal,
+                timingAfter.ScanlineCount,
+                timingAfter.FirstScanline,
+                timingAfter.CycleCount,
+                timingBefore.MasterClock == timingAfter.MasterClock);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(cpuState);
+            Marshal.FreeHGlobal(ppuState);
+        }
+    }
 
     private static CpuType ParseCpu(string value) => value.ToUpperInvariant() switch
     {
@@ -313,9 +518,23 @@ internal static class Program
         if (copied > capacity || copied != expected) throw new InvalidDataException($"Event copy incomplete: expected={expected}, copied={copied}, capacity={capacity}");
     }
 
+    private static void ValidateAndRecordEventCopy(CaptureDocument document, uint reported, uint copied, uint capacity)
+    {
+        document.filteredEventCount = reported;
+        document.copiedEventCount = copied;
+        document.eventCapacity = capacity;
+        ValidateEventCopy(reported, copied, capacity);
+    }
+
     private static void ValidateProfilerCount(uint count)
     {
         if (count > AbiLayout.ProfilerCapacity) throw new InvalidDataException($"Profiler count {count} exceeds native capacity");
+    }
+
+    private static void ValidateAndRecordProfilerCount(CaptureDocument document, uint count)
+    {
+        document.profilerCount = count;
+        ValidateProfilerCount(count);
     }
 
     private static bool ValidateBoundary(Boundary? expected, Boundary? observed)
@@ -325,13 +544,82 @@ internal static class Program
         return true;
     }
 
+    private static void RequireStopNotice(BreakNotice? notice, BreakSource expected, bool executionStopped)
+    {
+        if (notice is null) throw new TimeoutException($"No new CodeBreak notification for requested {expected} stop");
+        if (notice.Source != expected) throw new InvalidDataException($"Stop reason {notice.Source} did not match requested {expected}");
+        if (!executionStopped) throw new InvalidOperationException($"{expected} notification arrived without debugger stopped state");
+    }
+
+    private static byte[] BuildPartialEvidence(CaptureDocument document)
+    {
+        byte[] json = JsonBytes(document);
+        if (json.LongLength <= MaximumOutputBytes) return json;
+        document.status = "PARTIAL_OUTPUT_CAP";
+        document.rows.Clear();
+        document.profiler.Clear();
+        document.error = "Raw rows omitted because serialized evidence exceeded the 16 MiB cap.";
+        json = JsonBytes(document);
+        if (json.LongLength > MaximumOutputBytes) throw new InvalidDataException("Metadata-only partial receipt exceeds output quota");
+        return json;
+    }
+
+    private static void VerifyDmaJsonRoundTrip()
+    {
+        var source = new DmaChannelConfig
+        {
+            SrcAddress = 0x1234, TransferSize = 0x5678, HdmaTableAddress = 0x9ABC,
+            SrcBank = 0xDE, DestAddress = 0xF1, DmaActive = true, InvertDirection = true,
+            Decrement = true, FixedTransfer = true, HdmaIndirectAddressing = true,
+            TransferMode = 0x23, HdmaBank = 0x45, HdmaLineCounterAndRepeat = 0x67,
+            DoTransfer = true, HdmaFinished = true, UnusedControlFlag = true, UnusedRegister = 0x89
+        };
+        string json = JsonSerializer.Serialize(DmaChannelJson.From(source), JsonOptions);
+        DmaChannelJson? roundTrip = JsonSerializer.Deserialize<DmaChannelJson>(json, JsonOptions);
+        if (roundTrip is null || roundTrip.sourceAddress != 0x1234 || roundTrip.transferSize != 0x5678 ||
+            roundTrip.hdmaTableAddress != 0x9ABC || roundTrip.sourceBank != 0xDE ||
+            roundTrip.destinationAddress != 0xF1 || !roundTrip.dmaActive || !roundTrip.invertDirection ||
+            !roundTrip.decrement || !roundTrip.fixedTransfer || !roundTrip.hdmaIndirectAddressing ||
+            roundTrip.transferMode != 0x23 || roundTrip.hdmaBank != 0x45 ||
+            roundTrip.hdmaLineCounterAndRepeat != 0x67 || !roundTrip.doTransfer ||
+            !roundTrip.hdmaFinished || !roundTrip.unusedControlFlag || roundTrip.unusedRegister != 0x89)
+            throw new InvalidOperationException("DMA configuration JSON did not preserve synthetic nonzero fields");
+    }
+
+    private static void VerifyPartialOutputMetadata()
+    {
+        var document = new CaptureDocument
+        {
+            status = "PARTIAL",
+            filteredEventCount = 200_001,
+            copiedEventCount = 200_000,
+            eventCapacity = 200_000,
+            eventFilter = "synthetic-filter",
+            start = new Boundary(0x1234, 5, 6, 6, 7, 8, true, 9, 10, 11, 12, 13, true),
+            rows = []
+        };
+        for (int i = 0; i < 60_000; i++)
+            document.rows.Add(new RawEvent { operationValue = i, dmaChannelConfig = new DmaChannelJson { sourceAddress = (ushort)i } });
+        byte[] json = BuildPartialEvidence(document);
+        using JsonDocument parsed = JsonDocument.Parse(json);
+        JsonElement root = parsed.RootElement;
+        if (root.GetProperty("status").GetString() != "PARTIAL_OUTPUT_CAP" ||
+            root.GetProperty("filteredEventCount").GetUInt32() != 200_001 ||
+            root.GetProperty("copiedEventCount").GetUInt32() != 200_000 ||
+            root.GetProperty("eventFilter").GetString() != "synthetic-filter" ||
+            root.GetProperty("start").GetProperty("actualCpuCycleCount").GetUInt64() != 5 ||
+            root.GetProperty("rows").GetArrayLength() != 0)
+            throw new InvalidOperationException("Capped partial output lost observation metadata");
+    }
+
     private static void EnsureExports(Func<string, bool> exists)
     {
         string[] required =
         [
             "InitDll", "InitializeEmu", "LoadRom", "InitializeDebugger", "ReleaseDebugger",
             "IsExecutionStopped", "ResumeExecution", "Step", "Pause", "Stop", "Release",
-            "GetTimingInfo", "GetProgramCounter", "TakeEventSnapshot", "GetDebugEventCount",
+            "GetTimingInfo", "GetCpuState", "GetPpuState", "RegisterNotificationCallback",
+            "UnregisterNotificationCallback", "TakeEventSnapshot", "GetDebugEventCount",
             "GetDebugEvents", "SetEventViewerConfig", "GetProfilerData", "ResetProfiler"
         ];
         string? missing = required.FirstOrDefault(name => !exists(name));
@@ -361,7 +649,7 @@ internal static class Program
 
     private static void EnsureFreshOutputPath(string output)
     {
-        if (File.Exists(output) || File.Exists(output + ".partial.json"))
+        if (File.Exists(output) || File.Exists(output + ".partial.json") || File.Exists(output + ".host-run.json"))
             throw new IOException("Output path already exists; use a fresh attempt destination");
     }
 
@@ -407,12 +695,32 @@ internal static class Program
         public string cpu { get; set; } = "";
         public uint frameLimit { get; set; }
         public string producerSha256 { get; set; } = "";
+        public string depsJsonSha256 { get; set; } = "";
+        public string runtimeConfigSha256 { get; set; } = "";
+        public string appHostSha256 { get; set; } = "";
+        public Dictionary<string, NativeDependencyIdentity> nativeDependencies { get; set; } = [];
+        public string stagingLimitations { get; set; } = "";
+        public string observationAtomicity { get; set; } = "";
+        public string requestedCoreSha256 { get; set; } = "";
+        public string stagedCoreSha256 { get; set; } = "";
+        public string requestedFixtureSha256 { get; set; } = "";
+        public string stagedFixtureSha256 { get; set; } = "";
+        public string stagedCorePath { get; set; } = "";
+        public string stagedFixturePath { get; set; } = "";
+        public string startupCoverage { get; set; } = "";
+        public string eventFilter { get; set; } = "";
+        public bool stagedInputsStable { get; set; }
+        public bool stepRequested { get; set; }
+        public bool stepCompleted { get; set; }
+        public string startStopReason { get; set; } = "UNKNOWN";
+        public string completionReason { get; set; } = "NOT_OBSERVED";
         public Boundary? start { get; set; }
         public Boundary? end { get; set; }
         public Boundary? after { get; set; }
         public uint snapshotScanlineCount { get; set; }
         public uint filteredEventCount { get; set; }
         public uint copiedEventCount { get; set; }
+        public uint eventCapacity { get; set; }
         public uint profilerCount { get; set; }
         public bool boundaryStable { get; set; }
         public bool executionProgressed { get; set; }
@@ -422,10 +730,88 @@ internal static class Program
         public List<RawProfile> profiler { get; set; } = [];
     }
 
-    private sealed record Boundary(uint programCounter, ulong rawMasterClock, uint masterClockRate, uint frameCount, uint scanlineCount, int firstScanline, uint cyclesPerScanline)
+    private sealed record Boundary(
+        uint programCounter,
+        ulong actualCpuCycleCount,
+        ulong masterClockBefore,
+        ulong masterClock,
+        uint masterClockRate,
+        uint frameIdentity,
+        bool rasterPhaseKnown,
+        int? currentScanline,
+        uint? currentHorizontalClock,
+        uint timingScanlineCount,
+        int timingFirstScanline,
+        uint timingCyclesPerScanline,
+        bool masterClockStableDuringObservation);
+
+    private sealed class HostRunReceipt
     {
-        public static Boundary From(TimingInfo t, uint programCounter) =>
-            new(programCounter, t.MasterClock, t.MasterClockRate, t.FrameCount, t.ScanlineCount, t.FirstScanline, t.CycleCount);
+        public string capturePath { get; set; } = "";
+        public string captureSha256 { get; set; } = "";
+        public string partialCaptureSha256 { get; set; } = "";
+        public string captureStatus { get; set; } = "";
+        public string? captureError { get; set; }
+        public int hostReturnCode { get; set; }
+        public string cleanupOutcome { get; set; } = "";
+        public List<string> cleanupErrors { get; set; } = [];
+        public string operatingSystem { get; set; } = "";
+        public string runtime { get; set; } = "";
+        public string hostAssemblySha256 { get; set; } = "";
+        public string depsJsonSha256 { get; set; } = "";
+        public string runtimeConfigSha256 { get; set; } = "";
+        public string appHostSha256 { get; set; } = "";
+        public Dictionary<string, NativeDependencyIdentity> nativeDependencies { get; set; } = [];
+    }
+
+    private sealed record NativeDependencyIdentity(string loadedPath, string sha256);
+
+    private sealed record BreakNotice(BreakSource Source);
+
+    private sealed class NotificationInbox : IDisposable
+    {
+        private const int CodeBreakNotification = 5;
+        private readonly ConcurrentQueue<BreakNotice> _notices = new();
+        private readonly AutoResetEvent _ready = new(false);
+
+        public Native.NotificationCallback Callback { get; }
+
+        public NotificationInbox()
+        {
+            Callback = OnNotification;
+        }
+
+        private void OnNotification(int type, IntPtr parameter)
+        {
+            try
+            {
+                if (type == CodeBreakNotification && parameter != IntPtr.Zero)
+                {
+                    _notices.Enqueue(new BreakNotice((BreakSource)Marshal.ReadInt32(parameter)));
+                    _ready.Set();
+                }
+            }
+            catch { }
+        }
+
+        public BreakNotice? Wait(TimeSpan timeout)
+        {
+            var timer = Stopwatch.StartNew();
+            while (timer.Elapsed < timeout)
+            {
+                if (_notices.TryDequeue(out BreakNotice? notice)) return notice;
+                _ready.WaitOne(timeout - timer.Elapsed);
+            }
+            return _notices.TryDequeue(out BreakNotice? last) ? last : null;
+        }
+
+        public void Clear()
+        {
+            while (_notices.TryDequeue(out _)) { }
+            _ready.Reset();
+        }
+
+        public void Dispose() => _ready.Dispose();
     }
 
     private sealed class RawEvent
@@ -449,8 +835,50 @@ internal static class Program
         public int registerId { get; set; }
         public short breakpointId { get; set; }
         public sbyte dmaChannel { get; set; }
-        public DmaChannelConfig dmaChannelConfig { get; set; }
+        public DmaChannelJson dmaChannelConfig { get; set; } = new();
         public uint color { get; set; }
+    }
+
+    private sealed class DmaChannelJson
+    {
+        public ushort sourceAddress { get; set; }
+        public ushort transferSize { get; set; }
+        public ushort hdmaTableAddress { get; set; }
+        public byte sourceBank { get; set; }
+        public byte destinationAddress { get; set; }
+        public bool dmaActive { get; set; }
+        public bool invertDirection { get; set; }
+        public bool decrement { get; set; }
+        public bool fixedTransfer { get; set; }
+        public bool hdmaIndirectAddressing { get; set; }
+        public byte transferMode { get; set; }
+        public byte hdmaBank { get; set; }
+        public byte hdmaLineCounterAndRepeat { get; set; }
+        public bool doTransfer { get; set; }
+        public bool hdmaFinished { get; set; }
+        public bool unusedControlFlag { get; set; }
+        public byte unusedRegister { get; set; }
+
+        public static DmaChannelJson From(DmaChannelConfig c) => new()
+        {
+            sourceAddress = c.SrcAddress,
+            transferSize = c.TransferSize,
+            hdmaTableAddress = c.HdmaTableAddress,
+            sourceBank = c.SrcBank,
+            destinationAddress = c.DestAddress,
+            dmaActive = c.DmaActive,
+            invertDirection = c.InvertDirection,
+            decrement = c.Decrement,
+            fixedTransfer = c.FixedTransfer,
+            hdmaIndirectAddressing = c.HdmaIndirectAddressing,
+            transferMode = c.TransferMode,
+            hdmaBank = c.HdmaBank,
+            hdmaLineCounterAndRepeat = c.HdmaLineCounterAndRepeat,
+            doTransfer = c.DoTransfer,
+            hdmaFinished = c.HdmaFinished,
+            unusedControlFlag = c.UnusedControlFlag,
+            unusedRegister = c.UnusedRegister
+        };
     }
 
     private sealed class RawProfile
