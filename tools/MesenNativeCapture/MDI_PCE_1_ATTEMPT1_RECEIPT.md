@@ -5,3 +5,6 @@ Result: **POSITIVE_EVENT_RETRIEVAL, all pre-registered acceptance checks PASS** 
 - 13 rows, none previous-frame, identical in order/PC/scanline/horizontal/values to the MDI-EVENT-1 historical capture: Irq E136 @242.126; status read 0x20; read 0x10; reg IDs 16 (0x00,0x12), 17 (0x00,0x13), 18 (0x03,0x00); second Irq E136 @242.627; status read 0x10.
 - eventAccounting consistent (reported = recheck = copied = serialized = 13, sentinel intact); completeness NOT_ESTABLISHED.
 Note: execution reached the same window start as history (256.18), confirming the Pause-stop phase. Not claimed: completeness, determinism, IRQ-vector identity, CPU-cycle units, 262/263 resolution. Attempts 2 and 3 not run.
+
+## R1 re-stack addendum (non-native)
+PR #4 merged (no force-push) with PR #3 R1 head `a0d91400` after verifying it is the current #3 head. Clean merge; `--self-test` PASS. Attempt 1 above was executed on the PRE-R1 successor (exe 8C08A5C4...30F7, source 956268cd) under direct owner authorization given in this session; that binary is preserved. R1 successor (not natively run): exe 1246A4DF...D39B, dll B82750CF...C577, deps/runtimeconfig identical to the accepted host. Native results do not transfer to the R1 build; repeat attempt 1 on it needs separate authorization.
