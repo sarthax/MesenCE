@@ -28,3 +28,28 @@ One run, same fixture/core/window (`-Cpu NES -StopScanline 250 -EventAccounting`
 
 ## Disposition
 Scoped **GO** for the opt-in accounting extension (non-native). Event completeness **UNQUALIFIED**. MDI-HOST-REPRO-1 disposition not available at time of writing; accepted host binaries preserved.
+
+## R1 closeout (MDI-EVENT-COMPLETE-1-R1)
+
+### Host reproduction findings (MDI-HOST-REPRO-1)
+- Accepted host exe, deps.json and runtimeconfig.json reproduced byte-identically; the managed DLL did **not** (PE/debug-directory timestamps, module ID, PDB ID/checksum differed; IL and managed metadata matched within that review's scope). Whole-file DLL reproducibility remains **HOLD**.
+- Successor artifact hashes below identify those specific builds only; no attempt was made to force historical hashes. Accepted MDI-NES-2/3 binaries are untouched.
+- Successor build: .NET SDK 9.0.312, `dotnet build MesenNativeCapture.csproj -c Release -p:CETCompat=false -o <dir>`; run with .NET 9.0.23 runtime.
+
+### Accounting semantics corrections
+| Finding | Disposition |
+|---|---|
+| Empty tail reported as intact | Fixed: `sentinelStatus` is `INTACT_INSPECTED` / `MODIFIED` / `UNAVAILABLE_CONSUMED` (/`NOT_ALLOCATED`), with `sentinelBytesInspected`. Consumed sentinel is never "intact" and is an inconsistency. Replaces the earlier boolean (field never published beyond this draft). |
+| maxCopyRequested includes sentinel | Clarified: new `requestedCapacityRecords` (excludes sentinel). `sentinelDetects` / `sentinelDoesNotDetect` state scope: detects count growth between reads, over-return, and writes past the returned count inside the allocation; does **not** detect writes beyond the allocation or hidden events. `copied > maxRequested` is labeled a returned-value contract violation. |
+| serialized vs min(copied, reported) | Fixed to the documented strict contract `serialized == copied`; growth/reduction and over/under-return are labeled distinctly. Previously already rejected via `copied != reported`; now each field is individually correct. |
+
+### Non-native tests
+`--self-test` (no core loaded): `SELF_TEST_PASS`. New cases: zero events; copy consuming the sentinel; copy over requested capacity; empty/unavailable sentinel; count growth and reduction; serialized shorter/longer than copied, and equal to reported but not copied; excessive count; disabled behavior (flag parsing, `eventAccounting` omitted).
+
+### Artifacts
+- R1 build (`builds/mdi-event-complete-1-r1/out`): exe `8c08a5c4…`, dll `a4dfab2d…`; deps.json/runtimeconfig identical to accepted host.
+- First PR #3 build (`builds/mdi-event-complete-1/out`, exe `2dcad148…`, dll `fefb88f6…`) preserved, superseded.
+- Accepted host (`builds/mdi-nes-2/out`) exe `43CE9FB7…` unchanged.
+
+### Limitations (unchanged)
+Completeness UNQUALIFIED; effective config unreadable; pre-filter count, pre-window and previous-frame events not covered; DLL provenance HOLD; no native acceptance performed.
