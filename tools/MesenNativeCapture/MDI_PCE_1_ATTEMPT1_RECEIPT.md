@@ -8,3 +8,6 @@ Note: execution reached the same window start as history (256.18), confirming th
 
 ## R1 re-stack addendum (non-native)
 PR #4 merged (no force-push) with PR #3 R1 head `a0d91400` after verifying it is the current #3 head. Clean merge; `--self-test` PASS. Attempt 1 above was executed on the PRE-R1 successor (exe 8C08A5C4...30F7, source 956268cd) under direct owner authorization given in this session; that binary is preserved. R1 successor (not natively run): exe 1246A4DF...D39B, dll B82750CF...C577, deps/runtimeconfig identical to the accepted host. Native results do not transfer to the R1 build; repeat attempt 1 on it needs separate authorization.
+
+---
+**Supersession note (2026-12-01, MDI-STACK-DOC-1).** Statements above that predate the owner-authorized native attempts ("no native run", native HOLD, "not run" for later attempts, missing MDI-HOST-REPRO-1 disposition, NES-worded `coverageNote`, `sourceCommit` meaning, boolean-vs-tri-state accounting shape) are historical and are superseded by `MDI_PCE_HOST_1_FINAL_QUALIFICATION_RECEIPT.md`. Original text is intentionally left unchanged.

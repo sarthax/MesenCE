@@ -51,3 +51,6 @@ exe `8c08a5c40f8071e7...`, dll `b3950a6b0ce76441...` (prefixes; full hashes to b
 2. Correct the NES boundary PC pollution (changes the NES `pc` boundary field) or keep legacy.
 3. Resolve 262/263 via an independent VCE CR bit-2 observation (needs a native read or interop change).
 4. Window target 260 vs 261.
+
+---
+**Supersession note (2026-12-01, MDI-STACK-DOC-1).** Statements above that predate the owner-authorized native attempts ("no native run", native HOLD, "not run" for later attempts, missing MDI-HOST-REPRO-1 disposition, NES-worded `coverageNote`, `sourceCommit` meaning, boolean-vs-tri-state accounting shape) are historical and are superseded by `MDI_PCE_HOST_1_FINAL_QUALIFICATION_RECEIPT.md`. Original text is intentionally left unchanged.

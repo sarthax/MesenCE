@@ -4,3 +4,6 @@ One launch per control, no retry, R1 successor host (exe 1246A4DF...D39B; core E
 - (b) PERF-FIXTURE-2, target 10: PASS. Refused before stepping (target not after start scanline), BOUNDARY_FAILURE, exit 3, stepRequested false, partial evidence preserved.
 - (c) PERF-FIXTURE-2, target 262: PASS. Refused before stepping (beyond PCE conservative last line 261), BOUNDARY_FAILURE, exit 3.
 Not claimed: completeness, determinism, 262/263 resolution. Repeatability (attempt 3) and R1 positive repeat not run.
+
+---
+**Supersession note (2026-12-01, MDI-STACK-DOC-1).** Statements above that predate the owner-authorized native attempts ("no native run", native HOLD, "not run" for later attempts, missing MDI-HOST-REPRO-1 disposition, NES-worded `coverageNote`, `sourceCommit` meaning, boolean-vs-tri-state accounting shape) are historical and are superseded by `MDI_PCE_HOST_1_FINAL_QUALIFICATION_RECEIPT.md`. Original text is intentionally left unchanged.

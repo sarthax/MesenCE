@@ -53,3 +53,6 @@ Scoped **GO** for the opt-in accounting extension (non-native). Event completene
 
 ### Limitations (unchanged)
 Completeness UNQUALIFIED; effective config unreadable; pre-filter count, pre-window and previous-frame events not covered; DLL provenance HOLD; no native acceptance performed.
+
+---
+**Supersession note (2026-12-01, MDI-STACK-DOC-1).** Statements above that predate the owner-authorized native attempts ("no native run", native HOLD, "not run" for later attempts, missing MDI-HOST-REPRO-1 disposition, NES-worded `coverageNote`, `sourceCommit` meaning, boolean-vs-tri-state accounting shape) are historical and are superseded by `MDI_PCE_HOST_1_FINAL_QUALIFICATION_RECEIPT.md`. Original text is intentionally left unchanged.
