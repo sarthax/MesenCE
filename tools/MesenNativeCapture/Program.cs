@@ -11,6 +11,8 @@ namespace MesenNativeCapture;
 internal static class Program
 {
     private const string SourceCommit = "775651628f7c7339f22200746d80114ca6ba0deb";
+    private const int SpecificScanlineStep = 7; // StepType::SpecificScanline: stop at cycle 0 of the given scanline
+    private const int MaximumStopScanline = 311;
     private const int PpuFrameStep = 6; // Core/Debugger/DebugTypes.h: StepType::PpuFrame
     private const int MaximumFrames = 1;
     private static readonly TimeSpan BreakTimeout = TimeSpan.FromSeconds(30);
@@ -38,18 +40,20 @@ internal static class Program
     private static int Main(string[] args)
     {
         int exitCode = 0;
-        bool captureRequested = args.Length == 7 && args[0] == "--capture";
+        bool captureRequested = args.Length > 0 && args[0] == "--capture" &&
+            (args.Length == 7 || (args.Length == 9 && args[7] == "--stop-scanline"));
         if (captureRequested) _capturePath = Path.GetFullPath(args[6]);
         try
         {
             if (args.Length == 1 && args[0] == "--self-test") exitCode = SelfTest();
             else if (args.Length == 3 && args[0] == "--validate-core") exitCode = ValidateCore(args[1], args[2]);
-            else if (captureRequested) exitCode = Capture(args[1], args[2], args[3], args[4], args[5], args[6]);
+            else if (captureRequested) exitCode = Capture(args[1], args[2], args[3], args[4], args[5], args[6],
+                args.Length == 9 ? ParseStopScanline(args[8]) : null);
             else
             {
                 Console.Error.WriteLine("Usage: MesenNativeCapture --self-test");
                 Console.Error.WriteLine("   or: MesenNativeCapture --validate-core <core.dll> <core-sha256>");
-                Console.Error.WriteLine("   or: MesenNativeCapture --capture <core.dll> <core-sha256> <NES|PCE> <fixture> <fixture-sha256> <output.json>");
+                Console.Error.WriteLine("   or: MesenNativeCapture --capture <core.dll> <core-sha256> <NES|PCE> <fixture> <fixture-sha256> <output.json> [--stop-scanline <n>]");
                 exitCode = 2;
             }
         }
@@ -163,6 +167,7 @@ internal static class Program
         Rejects(() => ValidateAndRecordProfilerCount(countReceipt, 100_001), "profiler cap receipt");
         if (countReceipt.profilerCount != 100_001)
             throw new InvalidOperationException("Profiler count was not preserved before rejection");
+        WindowSelfTest();
         Rejects(() => ValidateBoundary(
             new Boundary(1, 2, 3, 3, 4, 5, true, 6, 7, 8, 9, 10, true),
             new Boundary(1, 2, 3, 3, 4, 5, true, 6, 7, 8, 9, 11, true)), "unstable held boundary");
@@ -216,11 +221,16 @@ internal static class Program
         return 0;
     }
 
-    private static int Capture(string corePath, string expectedCoreHash, string cpuName, string fixturePath, string expectedFixtureHash, string outputPath)
+    private static int Capture(string corePath, string expectedCoreHash, string cpuName, string fixturePath, string expectedFixtureHash, string outputPath, int? stopScanline = null)
     {
         AbiLayout.Verify();
         CpuType cpu = ParseCpu(cpuName);
         ValidateBounds(1);
+        if (stopScanline is not null)
+        {
+            ValidateStopScanlineRequest(stopScanline.Value);
+            if (cpu != CpuType.Nes) throw new ArgumentException("--stop-scanline capture window is qualified for NES only");
+        }
         string core = Path.GetFullPath(corePath);
         string fixture = Path.GetFullPath(fixturePath);
         string output = Path.GetFullPath(outputPath);
@@ -307,10 +317,32 @@ internal static class Program
             partial.start = ObserveBoundary(cpu);
             Native.ResetProfiler(cpu);
             inbox.Clear();
+            CaptureWindowEvidence? window = null;
+            if (stopScanline is not null)
+            {
+                window = new CaptureWindowEvidence { targetScanline = stopScanline.Value };
+                partial.captureWindow = window;
+                string? planFailure = CheckWindowPlan(partial.start, stopScanline.Value);
+                if (planFailure is not null)
+                {
+                    window.outcome = "BOUNDARY_FAILURE";
+                    window.failureReason = planFailure;
+                    throw new InvalidOperationException("Capture window refused before stepping: " + planFailure);
+                }
+            }
             partial.stepRequested = true;
-            Native.Step(cpu, 1, PpuFrameStep);
+            if (window is null)
+            {
+                Native.Step(cpu, 1, PpuFrameStep);
+            }
+            else
+            {
+                window.steps.Add(new WindowStep { stepType = "SpecificScanline", stepTypeCode = SpecificScanlineStep, count = stopScanline!.Value });
+                Native.Step(cpu, checked((uint)stopScanline.Value), SpecificScanlineStep);
+            }
             BreakNotice? completion = inbox.Wait(BreakTimeout);
             partial.completionReason = completion?.Source.ToString() ?? "TIMEOUT";
+            if (window is not null) window.steps[^1].completionReason = partial.completionReason;
             RequireStopNotice(completion, BreakSource.PpuStep, Native.IsExecutionStopped());
             partial.stepCompleted = true;
 
@@ -355,6 +387,15 @@ internal static class Program
             partial.coverageNote = "Capture begins after debugger initialization and an observed Pause CodeBreak; pre-debugger startup coverage is unknown. One PpuFrame request is not proof of full-raster or semantic completeness.";
             if (!partial.boundaryStable) partial.status = "PARTIAL_UNSTABLE_BOUNDARY";
             else if (!partial.executionProgressed) partial.status = "PARTIAL_NO_PROGRESS";
+            if (window is not null)
+            {
+                window.start = partial.start;
+                window.end = partial.end;
+                window.failureReason = CheckWindowEnd(partial.start, partial.end, window.targetScanline);
+                window.outcome = ClassifyWindow(window.failureReason, copied);
+                partial.coverageNote = "Capture window: one SpecificScanline step inside a single frame; events present are those since the last scanline -1 StartFrame clear. Not proof of full-frame or semantic completeness.";
+                if (window.failureReason is not null && partial.status == "CAPTURED_UNQUALIFIED") partial.status = "BOUNDARY_FAILURE";
+            }
 
             VerifyHash(Hash(File.ReadAllBytes(stagedCore)), expectedCoreHash);
             VerifyHash(Hash(File.ReadAllBytes(stagedFixture)), expectedFixtureHash);
@@ -537,6 +578,47 @@ internal static class Program
         ValidateProfilerCount(count);
     }
 
+    private static int ParseStopScanline(string value)
+    {
+        if (!int.TryParse(value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int n))
+            throw new ArgumentException("--stop-scanline must be a non-negative decimal integer");
+        return n;
+    }
+
+    private static void ValidateStopScanlineRequest(int scanline)
+    {
+        if (scanline < 0 || scanline > MaximumStopScanline) throw new ArgumentOutOfRangeException(nameof(scanline));
+    }
+
+    // Returns null when the plan is acceptable, otherwise a fail-closed reason. Pure; unit-testable.
+    private static string? CheckWindowPlan(Boundary? start, int target)
+    {
+        if (start is null || !start.rasterPhaseKnown || start.currentScanline is null || start.currentHorizontalClock is null) return "start raster phase unknown";
+        if (!start.masterClockStableDuringObservation) return "start observation unstable";
+        if (start.currentScanline.Value < 0) return "start scanline is in the pre-render line";
+        int last = start.timingFirstScanline + (int)start.timingScanlineCount - 1;
+        if (target > last) return "target scanline beyond last scanline of frame (would wrap and clear events)";
+        if (target <= start.currentScanline.Value) return "target scanline not after start scanline (step would cross the frame wrap)";
+        return null;
+    }
+
+    // Returns null when the end position proves the window boundary, otherwise a reason.
+    private static string? CheckWindowEnd(Boundary? start, Boundary? end, int target)
+    {
+        if (start is null || end is null || end.currentScanline is null || end.currentHorizontalClock is null || start.currentScanline is null) return "end raster phase unknown";
+        if (!end.masterClockStableDuringObservation) return "end observation unstable";
+        if (end.currentScanline.Value != target) return $"end scanline {end.currentScanline.Value} != target {target}";
+        if (end.currentHorizontalClock.Value > 2) return $"end cycle {end.currentHorizontalClock.Value} not at scanline start";
+        if (end.actualCpuCycleCount <= start.actualCpuCycleCount) return "no CPU progress";
+        ulong lines = (ulong)(target - start.currentScanline.Value);
+        ulong maxCpu = (lines + 1) * start.timingCyclesPerScanline / 3 + 4;
+        if (end.actualCpuCycleCount - start.actualCpuCycleCount > maxCpu) return "CPU cycle delta exceeds single-frame bound";
+        return null;
+    }
+
+    private static string ClassifyWindow(string? failure, uint copiedEvents) =>
+        failure is not null ? "BOUNDARY_FAILURE" : copiedEvents == 0 ? "EMPTY_EVENT_RETRIEVAL" : "POSITIVE_EVENT_RETRIEVAL";
+
     private static bool ValidateBoundary(Boundary? expected, Boundary? observed)
     {
         if (expected is null || observed is null || !expected.Equals(observed))
@@ -679,6 +761,38 @@ internal static class Program
         finally { if (File.Exists(temp)) File.Delete(temp); }
     }
 
+    private static Boundary WB(int? scan, uint? cyc, ulong cpu = 1000, bool known = true, bool stable = true) =>
+        new(0xC000, cpu, cpu, cpu, 1789773, 1, known, scan, cyc, 262, -1, 341, stable);
+
+    private static void WindowSelfTest()
+    {
+        Rejects(() => ValidateStopScanlineRequest(-1), "negative stop scanline");
+        Rejects(() => ValidateStopScanlineRequest(312), "oversized stop scanline");
+        Rejects(() => ParseStopScanline("-3"), "signed stop scanline text");
+        Rejects(() => ParseStopScanline("abc"), "non-numeric stop scanline");
+        void Expect(string? actual, bool shouldFail, string label)
+        {
+            if ((actual is not null) != shouldFail) throw new InvalidOperationException("Window check wrong: " + label + " -> " + (actual ?? "null"));
+        }
+        Boundary start = WB(240, 12);
+        Expect(CheckWindowPlan(start, 250), false, "valid plan");
+        Expect(CheckWindowPlan(start, 240), true, "target equals start");
+        Expect(CheckWindowPlan(start, 100), true, "target before start (frame wrap)");
+        Expect(CheckWindowPlan(start, 261), true, "target past last scanline");
+        Expect(CheckWindowPlan(WB(-1, 0), 10), true, "start in pre-render");
+        Expect(CheckWindowPlan(WB(null, null), 10), true, "start unknown");
+        Expect(CheckWindowPlan(WB(240, 12, known: false), 250), true, "raster phase unknown");
+        Expect(CheckWindowPlan(WB(240, 12, stable: false), 250), true, "unstable start");
+        Expect(CheckWindowEnd(start, WB(250, 0, 1000 + 1137), 250), false, "valid end");
+        Expect(CheckWindowEnd(start, WB(249, 0, 1000 + 1100), 250), true, "wrong end scanline");
+        Expect(CheckWindowEnd(start, WB(250, 200, 1000 + 1100), 250), true, "wrong end cycle");
+        Expect(CheckWindowEnd(start, WB(250, 0, 1000), 250), true, "no progress");
+        Expect(CheckWindowEnd(start, WB(250, 0, 1000 + 30000), 250), true, "wrapped whole frame");
+        Expect(CheckWindowEnd(start, WB(null, null), 250), true, "end unknown");
+        if (ClassifyWindow("x", 5) != "BOUNDARY_FAILURE" || ClassifyWindow(null, 0) != "EMPTY_EVENT_RETRIEVAL" || ClassifyWindow(null, 3) != "POSITIVE_EVENT_RETRIEVAL")
+            throw new InvalidOperationException("Window outcome classification wrong");
+    }
+
     private static void Rejects(Action action, string label)
     {
         try { action(); }
@@ -717,6 +831,8 @@ internal static class Program
         public Boundary? start { get; set; }
         public Boundary? end { get; set; }
         public Boundary? after { get; set; }
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public CaptureWindowEvidence? captureWindow { get; set; }
         public uint snapshotScanlineCount { get; set; }
         public uint filteredEventCount { get; set; }
         public uint copiedEventCount { get; set; }
@@ -728,6 +844,24 @@ internal static class Program
         public string? error { get; set; }
         public List<RawEvent> rows { get; set; } = [];
         public List<RawProfile> profiler { get; set; } = [];
+    }
+
+    private sealed class WindowStep
+    {
+        public string stepType { get; set; } = "";
+        public int stepTypeCode { get; set; }
+        public int count { get; set; }
+        public string completionReason { get; set; } = "NOT_OBSERVED";
+    }
+
+    private sealed class CaptureWindowEvidence
+    {
+        public int targetScanline { get; set; }
+        public List<WindowStep> steps { get; set; } = [];
+        public Boundary? start { get; set; }
+        public Boundary? end { get; set; }
+        public string outcome { get; set; } = "NOT_EVALUATED";
+        public string? failureReason { get; set; }
     }
 
     private sealed record Boundary(
