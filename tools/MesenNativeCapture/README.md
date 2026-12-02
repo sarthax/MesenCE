@@ -1,0 +1,144 @@
+# MesenCE native capture host (MDI-1B)
+
+This standalone Windows x64 host loads one exact `MesenCore.dll`, owns that
+emulator instance from initialization through release, and writes one bounded
+JSON evidence file. It does not attach to another process or provide a socket,
+MCP, UI, or Workbench surface.
+
+## Build
+
+Local validated environment:
+
+- MesenCE source `775651628f7c7339f22200746d80114ca6ba0deb`
+- Visual Studio 2026 Community / MSBuild 18.9.1
+- MSVC v143 default toolset `14.44.35207`
+- Windows SDK `10.0.26100`
+- .NET SDK `9.0.312` for this host
+
+Build the core from the solution root (the `SolutionDir` property is needed
+when building the VC project directly):
+
+```powershell
+& 'C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe' `
+  InteropDLL\InteropDLL.vcxproj /m `
+  /p:SolutionDir=D:\Claude\NES2PCE-Emulator-Dev\MesenCE-MDI-1B\ `
+  /p:Configuration=Release /p:Platform=x64 /p:BuildProjectReferences=true
+```
+
+Build and run host-only rejection/layout tests:
+
+```powershell
+dotnet build tools\MesenNativeCapture\MesenNativeCapture.csproj -c Release
+dotnet run --project tools\MesenNativeCapture\MesenNativeCapture.csproj -c Release -- --self-test
+dotnet run --project tools\MesenNativeCapture\MesenNativeCapture.csproj -c Release -- --validate-core bin\win-x64\Release\MesenCore.dll <core-sha256>
+```
+
+The MesenCE UI targets `net10.0`; this machine has no .NET 10 SDK/reference
+packs. The native core target builds independently. The host targets available
+.NET 9 and uses the C ABI from the pinned source.
+
+## Native ABI
+
+`abi_probe.cpp` is compiled against the pinned native headers and static-asserts
+the native structure sizes/offsets. `NativeAbi.cs` checks corresponding managed
+layouts at process start. `ProfiledFunction` is 56 bytes; MesenCE's
+`Profiler::GetProfilerData` still caps at 100,000 rows, and the host allocates
+that full native capacity. `DebugEventInfo` is 80 bytes. The MesenCE PCE event
+configuration is 248 bytes (30 category entries, 32-bit SuperGrafx selector,
+one-byte previous-frame flag), not the archived Mesen2 228-byte layout.
+
+Every raw event retains native fields and flags. An operation is explicitly
+marked valid only when `ReadWriteOp` is set; a target is valid only when
+`WithTargetMemory` is set. Invalid zero-filled records are not represented as
+memory accesses. The exported event rows have no absolute timestamp or loss
+counter.
+
+## Capture protocol, receipts, and limitations
+
+The host uses MesenCE's notification API. It first observes a fresh
+`CodeBreak(Pause)` before recording the start state. It then submits one
+`Step(PpuFrame)` and waits (30-second in-host timeout) for a subsequent
+`CodeBreak(PpuStep)`. It never calls `Pause()` after requesting the frame step:
+in this revision Pause itself submits a one-instruction step. The stopped
+boolean is only a secondary held-state check after the matching notification.
+The capture records requested/completed state, stop reason, CPU-cycle progress,
+and end/readback boundary equality. An external watchdog is still mandatory;
+native calls may block outside the host's notification wait.
+
+The reported CPU cycle counter comes from `GetCpuState`; master clock and rate
+come from `TimingInfo` and retain separate fields. NES scanline/cycle/frame come
+from `NesPpuState`; PCE primary VDC scanline/HClock/frame come from
+`PceVideoState`. `TimingInfo` scanline count, first scanline, and cycles per
+scanline are explicitly geometry, not current raster phase. CPU, PPU and timing
+reads are sequential and are **not an atomic multi-device snapshot**. PCE
+SuperGrafx VDC2 phase is not separately read. Capture starts only after the
+debugger has been initialized and a Pause break observed; activity before that
+point is unknown and is not included in claimed coverage.
+
+The event filter is recorded: every NES category (22) or PCE category (30) is
+enabled, previous-frame fill is disabled, and PCE SGX selection is `Both`.
+Reported/capacity/copied event counts are recorded before incomplete-copy
+rejection. Profiler count is likewise retained before bounds checks. DMA
+configuration is explicitly mapped to JSON properties; invalid zero-filled
+memory operations remain guarded by their native validity flags.
+
+Inputs are copied to a unique `<output>.inputs` directory, marked read-only and
+hashed before/after. The capture records requested/staged core and fixture
+digests, host assembly/apphost, `.deps.json`, runtime config, Windows native
+dependency digests, runtime/OS, and explicit filter configuration. Read-only
+attributes are not a security boundary: a privileged or concurrent external
+writer can still modify files between checks. Outputs include the capture or
+`.partial.json`, a post-cleanup `.host-run.json`, and the external
+`.watchdog.json` with observed process exit code. Cleanup exceptions are not
+swallowed; a capture file alone is not proof of successful shutdown. Output
+quota is 16 MiB and event capacity is 200,000 rows. `CAPTURED_UNQUALIFIED` does
+not imply semantic qualification or complete event coverage.
+
+### Exact authorized smoke procedure (not run)
+
+1. Obtain explicit owner authorization for the exact original **synthetic**
+   NES or PCE fixture and retain its expected SHA-256. Do not use commercial
+   ROMs.
+2. Build the standalone host and use the already validated pinned
+   `MesenCore.dll`; verify its digest with `--validate-core`. Do not rebuild the
+   core unless one of its inputs changes.
+3. Hash the host apphost, assembly, `.deps.json`, `.runtimeconfig.json`, core,
+   and approved fixture. Choose a fresh output path on an isolated local volume.
+4. From PowerShell 7, invoke the wrapper below with those exact hashes and
+   `-TimeoutSeconds 120`. The wrapper enforces identities, launches one host,
+   kills only that process tree at timeout, and writes stdout/stderr and an
+   observed process receipt. Review host cleanup status separately.
+
+```powershell
+$app = (Resolve-Path .\tools\MesenNativeCapture\bin\Release\net9.0\win-x64\MesenNativeCapture.exe).Path
+$assembly = [IO.Path]::ChangeExtension($app, '.dll')
+$deps = [IO.Path]::ChangeExtension($assembly, '.deps.json')
+$runtime = [IO.Path]::ChangeExtension($assembly, '.runtimeconfig.json')
+$core = (Resolve-Path .\bin\win-x64\Release\MesenCore.dll).Path
+$fixture = (Resolve-Path $env:MESENCE_APPROVED_FIXTURE).Path
+$fixtureSha256 = $env:MESENCE_APPROVED_FIXTURE_SHA256
+if (-not $fixtureSha256) { throw 'Set the owner-authorized fixture SHA-256' }
+if ((Get-FileHash $fixture -Algorithm SHA256).Hash -ne $fixtureSha256.ToUpperInvariant()) { throw 'Authorized fixture hash mismatch' }
+$coreSha256 = 'E5C6F79F8B7F4A3A5818A2AE572B25412C2E3558217B9B26E405C39517CA1997'
+if ((Get-FileHash $core -Algorithm SHA256).Hash -ne $coreSha256) { throw 'Pinned core hash mismatch' }
+$attempt = Join-Path $env:TEMP ("MesenCapture-" + [guid]::NewGuid().ToString('N'))
+$out = Join-Path $attempt 'capture.json'
+.\tools\MesenNativeCapture\run-capture-watchdog.ps1 `
+  -HostExe $app `
+  -HostSha256 (Get-FileHash $app -Algorithm SHA256).Hash `
+  -AssemblySha256 (Get-FileHash $assembly -Algorithm SHA256).Hash `
+  -DepsSha256 (Get-FileHash $deps -Algorithm SHA256).Hash `
+  -RuntimeConfigSha256 (Get-FileHash $runtime -Algorithm SHA256).Hash `
+  -CoreDll $core -CoreSha256 $coreSha256 `
+  -Cpu PCE -OriginalFixture $fixture `
+  -FixtureSha256 $fixtureSha256 `
+  -OutputJson $out -TimeoutSeconds 120
+```
+
+The `--capture` path and watchdog were not run for this correction; no owner
+fixture authorization was provided. The procedure is a qualification handoff,
+not a claim that native lifecycle behavior has been smoke-tested.
+
+MesenCE is GPL-3.0. Keep its notices and provide Corresponding Source and
+license terms as required before distributing linked binaries or modified
+source.
