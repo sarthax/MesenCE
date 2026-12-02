@@ -13,6 +13,9 @@ internal static class Program
     private const string SourceCommit = "775651628f7c7339f22200746d80114ca6ba0deb";
     private const int SpecificScanlineStep = 7; // StepType::SpecificScanline: stop at cycle 0 of the given scanline
     private const int MaximumStopScanline = 311;
+    private const int PceConservativeLastScanline = 261;   // 262-line VCE frame, lines 0..261
+    private const uint PceClockPerScanline = 1365;         // master-clock units (PceConstants::ClockPerScanline)
+    private const uint PceMaxEndHClock = 12;               // one slowest CPU cycle in master clocks; observed stop is HClock 0
     private const int PpuFrameStep = 6; // Core/Debugger/DebugTypes.h: StepType::PpuFrame
     private const int MaximumFrames = 1;
     private static readonly TimeSpan BreakTimeout = TimeSpan.FromSeconds(30);
@@ -167,6 +170,8 @@ internal static class Program
         if (countReceipt.profilerCount != 100_001)
             throw new InvalidOperationException("Profiler count was not preserved before rejection");
         WindowSelfTest();
+        PceCpuAbiSelfTest();
+        PceWindowSelfTest();
         EventAccountingSelfTest();
         Rejects(() => ValidateBoundary(
             new Boundary(1, 2, 3, 3, 4, 5, true, 6, 7, 8, 9, 10, true),
@@ -229,7 +234,7 @@ internal static class Program
         if (stopScanline is not null)
         {
             ValidateStopScanlineRequest(stopScanline.Value);
-            if (cpu != CpuType.Nes) throw new ArgumentException("--stop-scanline capture window is qualified for NES only");
+            if (cpu != CpuType.Nes && cpu != CpuType.Pce) throw new ArgumentException("--stop-scanline capture window is qualified for NES and PCE only");
         }
         string core = Path.GetFullPath(corePath);
         string fixture = Path.GetFullPath(fixturePath);
@@ -322,7 +327,7 @@ internal static class Program
             {
                 window = new CaptureWindowEvidence { targetScanline = stopScanline.Value };
                 partial.captureWindow = window;
-                string? planFailure = CheckWindowPlan(partial.start, stopScanline.Value);
+                string? planFailure = CheckWindowPlan(partial.start, stopScanline.Value, cpu);
                 if (planFailure is not null)
                 {
                     window.outcome = "BOUNDARY_FAILURE";
@@ -421,7 +426,7 @@ internal static class Program
             {
                 window.start = partial.start;
                 window.end = partial.end;
-                window.failureReason = CheckWindowEnd(partial.start, partial.end, window.targetScanline);
+                window.failureReason = CheckWindowEnd(partial.start, partial.end, window.targetScanline, cpu);
                 window.outcome = ClassifyWindow(window.failureReason, copied);
                 partial.coverageNote = "Capture window: one SpecificScanline step inside a single frame; events present are those since the last scanline -1 StartFrame clear. Not proof of full-frame or semantic completeness.";
                 if (window.failureReason is not null && partial.status == "CAPTURED_UNQUALIFIED") partial.status = "BOUNDARY_FAILURE";
@@ -533,7 +538,9 @@ internal static class Program
             TimingInfo timingAfter = Native.GetTimingInfo(cpu);
 
             ulong cpuCycles = unchecked((ulong)Marshal.ReadInt64(cpuState, 0));
-            uint programCounter = unchecked((uint)Marshal.ReadInt32(cpuState, 8));
+            byte[] rawCpu = new byte[CpuStateLayout.RawBytes];
+            Marshal.Copy(cpuState, rawCpu, 0, rawCpu.Length);
+            uint programCounter = CpuStateLayout.DecodeProgramCounter(cpu, rawCpu);
             uint frame;
             int scanline;
             uint horizontal;
@@ -700,20 +707,25 @@ internal static class Program
     }
 
     // Returns null when the plan is acceptable, otherwise a fail-closed reason. Pure; unit-testable.
-    private static string? CheckWindowPlan(Boundary? start, int target)
+    private static string? CheckWindowPlan(Boundary? start, int target, CpuType cpu = CpuType.Nes)
     {
+        if (cpu != CpuType.Nes && cpu != CpuType.Pce) return "unsupported CPU for capture window";
         if (start is null || !start.rasterPhaseKnown || start.currentScanline is null || start.currentHorizontalClock is null) return "start raster phase unknown";
         if (!start.masterClockStableDuringObservation) return "start observation unstable";
         if (start.currentScanline.Value < 0) return "start scanline is in the pre-render line";
         int last = start.timingFirstScanline + (int)start.timingScanlineCount - 1;
+        // PCE: reported timing metadata (263) disagrees with VCE/PpuFrame (262 unless VCE CR bit 2). The raw value stays in the
+        // receipt; the plan uses the smaller (safe) frame length so a target never sits on a possibly-wrapped line.
+        if (cpu == CpuType.Pce) last = Math.Min(last, PceConservativeLastScanline);
         if (target > last) return "target scanline beyond last scanline of frame (would wrap and clear events)";
         if (target <= start.currentScanline.Value) return "target scanline not after start scanline (step would cross the frame wrap)";
         return null;
     }
 
     // Returns null when the end position proves the window boundary, otherwise a reason.
-    private static string? CheckWindowEnd(Boundary? start, Boundary? end, int target)
+    private static string? CheckWindowEnd(Boundary? start, Boundary? end, int target, CpuType cpu = CpuType.Nes)
     {
+        if (cpu == CpuType.Pce) return CheckPceWindowEnd(start, end, target);
         if (start is null || end is null || end.currentScanline is null || end.currentHorizontalClock is null || start.currentScanline is null) return "end raster phase unknown";
         if (!end.masterClockStableDuringObservation) return "end observation unstable";
         if (end.currentScanline.Value != target) return $"end scanline {end.currentScanline.Value} != target {target}";
@@ -722,6 +734,26 @@ internal static class Program
         ulong lines = (ulong)(target - start.currentScanline.Value);
         ulong maxCpu = (lines + 1) * start.timingCyclesPerScanline / 3 + 4;
         if (end.actualCpuCycleCount - start.actualCpuCycleCount > maxCpu) return "CPU cycle delta exceeds single-frame bound";
+        return null;
+    }
+
+    // PCE end gate. CPU CycleCount units/speed are NOT qualified (observed ratio to master clock is 3, source-unverified), so no
+    // NES-style cycle conversion is used. Bounds come from master-clock units, which are verified (1365 per scanline).
+    private static string? CheckPceWindowEnd(Boundary? start, Boundary? end, int target)
+    {
+        if (start is null || end is null || end.currentScanline is null || end.currentHorizontalClock is null || start.currentScanline is null) return "end raster phase unknown";
+        if (!end.masterClockStableDuringObservation) return "end observation unstable";
+        if (end.frameIdentity != start.frameIdentity) return "end frame identity differs from start (frame wrap)";
+        if (end.currentScanline.Value != target) return $"end scanline {end.currentScanline.Value} != target {target}";
+        if (end.currentHorizontalClock.Value > PceMaxEndHClock) return $"end HClock {end.currentHorizontalClock.Value} not at scanline start";
+        if (end.actualCpuCycleCount <= start.actualCpuCycleCount) return "no CPU progress";
+        if (end.masterClock <= start.masterClock) return "no master clock progress";
+        ulong lines = (ulong)(target - start.currentScanline.Value);
+        ulong maxMaster = (lines + 1) * PceClockPerScanline;
+        ulong dMaster = end.masterClock - start.masterClock;
+        if (dMaster > maxMaster) return "master clock delta exceeds single-frame bound";
+        // Any CPU cycle takes >= 1 master clock, so CPU delta cannot legitimately exceed the master delta (unit-agnostic sanity bound).
+        if (end.actualCpuCycleCount - start.actualCpuCycleCount > dMaster) return "CPU cycle delta exceeds master clock delta";
         return null;
     }
 
@@ -933,6 +965,61 @@ internal static class Program
 
     private static Boundary WB(int? scan, uint? cyc, ulong cpu = 1000, bool known = true, bool stable = true) =>
         new(0xC000, cpu, cpu, cpu, 1789773, 1, known, scan, cyc, 262, -1, 341, stable);
+
+    private static Boundary PB(int? scan, uint? cyc, ulong cpu, ulong master, uint frame = 7, uint count = 263, bool stable = true) =>
+        new(0xE136, cpu, master, master, 21477270, frame, true, scan, cyc, count, 0, 1365, stable);
+
+    private static void PceCpuAbiSelfTest()
+    {
+        // PceCpuState: u64 cycles@0, u16 PC@8, u8 SP@10, u8 A@11, X@12, Y@13, PS@14 (size 16). Nonzero SP/A must not leak into PC.
+        byte[] pce = new byte[CpuStateLayout.RawBytes];
+        pce[8] = 0x36; pce[9] = 0xE1; pce[10] = 0xFF; pce[11] = 0xAB;
+        if (CpuStateLayout.DecodeProgramCounter(CpuType.Pce, pce) != 0xE136) throw new InvalidOperationException("PCE PC polluted by SP/A bytes");
+        pce[10] = 0; pce[11] = 0;
+        if (CpuStateLayout.DecodeProgramCounter(CpuType.Pce, pce) != 0xE136) throw new InvalidOperationException("PCE PC wrong with zero SP/A");
+        byte[] nes = new byte[CpuStateLayout.RawBytes];
+        nes[8] = 0x4F; nes[9] = 0xC0; nes[10] = 0x01; nes[11] = 0x02;  // legacy NES read keeps SP/A in the high 16 bits (NesCpuState PC is really u16)
+        if (CpuStateLayout.DecodeProgramCounter(CpuType.Nes, nes) != 0x0201C04F) throw new InvalidOperationException("NES 32-bit PC decoding changed");
+        Rejects(() => CpuStateLayout.DecodeProgramCounter(CpuType.Snes, pce), "unsupported CPU layout");
+        Rejects(() => CpuStateLayout.DecodeProgramCounter(CpuType.Pce, new byte[8]), "short CPU state buffer");
+    }
+
+    private static void PceWindowSelfTest()
+    {
+        void Expect(string? actual, bool shouldFail, string label)
+        {
+            if ((actual is not null) != shouldFail) throw new InvalidOperationException("PCE window check wrong: " + label + " -> " + (actual ?? "null"));
+        }
+        const CpuType P = CpuType.Pce;
+        Boundary start = PB(256, 100, 1000, 10_000_000);
+        Expect(CheckWindowPlan(start, 261, P), false, "valid PCE plan to 261");
+        Expect(CheckWindowPlan(start, 258, P), false, "valid PCE plan inside frame");
+        Expect(CheckWindowPlan(start, 262, P), true, "262 may be a wrapped/extra line (263 metadata unresolved)");
+        Expect(CheckWindowPlan(start, 256, P), true, "target equals start");
+        Expect(CheckWindowPlan(start, 10, P), true, "target before start (clearing boundary)");
+        Expect(CheckWindowPlan(PB(256, 0, 1, 1, count: 262), 262, P), true, "262-count metadata also rejects 262");
+        Expect(CheckWindowPlan(PB(null, null, 1, 1), 261, P), true, "start unknown");
+        Expect(CheckWindowPlan(start, 261, CpuType.Snes), true, "unsupported CPU");
+        ulong m0 = 10_000_000, c0 = 1000;
+        Expect(CheckWindowEnd(start, PB(261, 0, c0 + 1700, m0 + 5 * 1365), 261, P), false, "valid end");
+        Expect(CheckWindowEnd(start, PB(261, 12, c0 + 1700, m0 + 5 * 1365 + 12), 261, P), false, "end HClock at slack limit");
+        Expect(CheckWindowEnd(start, PB(261, 13, c0 + 1700, m0 + 5 * 1365 + 13), 261, P), true, "end HClock beyond slack");
+        Expect(CheckWindowEnd(start, PB(260, 0, c0 + 1700, m0 + 4 * 1365), 261, P), true, "wrong scanline");
+        Expect(CheckWindowEnd(start, PB(261, 0, c0 + 1700, m0 + 5 * 1365, frame: 8), 261, P), true, "frame identity changed (wrap)");
+        Expect(CheckWindowEnd(start, PB(261, 0, c0, m0 + 5 * 1365), 261, P), true, "no CPU progress");
+        Expect(CheckWindowEnd(start, PB(261, 0, c0 + 5, m0), 261, P), true, "no master progress");
+        Expect(CheckWindowEnd(start, PB(261, 0, c0 + 9, m0 + 10 * 1365), 261, P), true, "master delta over single-frame bound");
+        Expect(CheckWindowEnd(start, PB(261, 0, c0 + 50000, m0 + 5 * 1365), 261, P), true, "CPU delta over master delta (unit sanity)");
+        Expect(CheckWindowEnd(start, PB(261, 0, c0 + 1700, m0 + 5 * 1365, stable: false), 261, P), true, "unstable end");
+        Expect(CheckWindowEnd(start, PB(null, null, c0 + 1, m0 + 1), 261, P), true, "end unknown");
+        // NES behaviour is unchanged by the optional cpu argument (defaults to NES).
+        Boundary nstart = WB(240, 12);
+        Expect(CheckWindowPlan(nstart, 250), false, "NES default plan unchanged");
+        Expect(CheckWindowEnd(nstart, WB(250, 0, 1000 + 1137), 250), false, "NES default end unchanged");
+        // 262/263: raw reported count is preserved on the boundary record, never normalized.
+        if (PB(256, 0, 1, 1).timingScanlineCount != 263) throw new InvalidOperationException("raw 263 not preserved");
+        if (ClassifyWindow("x", 5) != "BOUNDARY_FAILURE" || ClassifyWindow(null, 0) != "EMPTY_EVENT_RETRIEVAL") throw new InvalidOperationException("PCE empty vs failed disposition");
+    }
 
     private static void WindowSelfTest()
     {
@@ -1229,5 +1316,25 @@ internal static class Program
         public int logicalAddress { get; set; }
         public int memoryType { get; set; }
         public int flags { get; set; }
+    }
+}
+
+// CPU-specific raw state layouts (bytes copied from GetCpuState). Fail closed for any other CPU.
+internal static class CpuStateLayout
+{
+    internal const int RawBytes = 24;              // large enough for NesCpuState (24); PceCpuState is 16
+    internal const int PcOffset = 8;               // both layouts; width differs
+    internal static uint DecodeProgramCounter(CpuType cpu, ReadOnlySpan<byte> raw)
+    {
+        if (raw.Length < RawBytes) throw new ArgumentException("CPU state buffer too short");
+        return cpu switch
+        {
+            // LEGACY (preserved by request, flagged): NesCpuState is u64 CycleCount@0; u16 PC@8; u8 SP@10; u8 A@11 (size 24), so this
+            // 32-bit read includes SP/A in bits 16-31. Kept byte-for-byte so accepted NES receipts remain comparable.
+            CpuType.Nes => System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(raw.Slice(PcOffset, 4)),
+            // PceCpuState: u64 CycleCount@0; u16 PC@8; u8 SP@10; u8 A@11; X@12; Y@13; PS@14 (size 16). Only 16 bits are PC.
+            CpuType.Pce => System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(raw.Slice(PcOffset, 2)),
+            _ => throw new NotSupportedException("Unsupported CPU state layout: " + cpu)
+        };
     }
 }
