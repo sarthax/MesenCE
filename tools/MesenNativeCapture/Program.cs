@@ -625,30 +625,42 @@ internal static class Program
         return true;
     }
 
+    internal const string SentinelNotAllocated = "NOT_ALLOCATED";
+    internal const string SentinelIntactInspected = "INTACT_INSPECTED";
+    internal const string SentinelModified = "MODIFIED";
+    internal const string SentinelUnavailableConsumed = "UNAVAILABLE_CONSUMED";
+
+    // Tri-state: an empty inspected region is never reported as intact (the copy consumed the sentinel record).
+    internal static string ClassifySentinel(ReadOnlySpan<byte> tail, uint sentinelRecords)
+    {
+        if (sentinelRecords == 0) return SentinelNotAllocated;
+        if (tail.Length == 0) return SentinelUnavailableConsumed;
+        foreach (byte b in tail) if (b != SentinelPattern) return SentinelModified;
+        return SentinelIntactInspected;
+    }
+
     // Pure, unit-testable. Returns observed inconsistencies; an empty list means only "no inconsistency observed".
+    // Contract: serialized rows must equal copiedCount (the host serializes every copied record or the capture is rejected).
     internal static List<string> EvaluateEventAccounting(uint reported, uint recheck, uint hostLimit, uint maxRequested,
-        uint copied, bool sentinelIntact, int serialized)
+        uint copied, string sentinelStatus, int serialized)
     {
         var problems = new List<string>();
         if (reported > hostLimit) problems.Add($"reported {reported} exceeds host limit {hostLimit} (host-side truncation)");
-        if (recheck != reported) problems.Add($"count changed between reads: {reported} then {recheck}");
-        if (copied > maxRequested) problems.Add($"copied {copied} exceeds requested maximum {maxRequested}");
-        if (copied != reported) problems.Add($"copied {copied} != reported {reported}");
-        if (!sentinelIntact) problems.Add("sentinel region was modified");
-        if (serialized != (int)Math.Min(copied, reported)) problems.Add($"serialized rows {serialized} != copied {copied}");
+        if (recheck > reported) problems.Add($"count changed between reads: {reported} then {recheck} (growth)");
+        else if (recheck < reported) problems.Add($"count changed between reads: {reported} then {recheck} (reduction)");
+        if (copied > maxRequested) problems.Add($"copied {copied} exceeds requested maximum {maxRequested} (returned-value contract violation)");
+        if (copied > reported) problems.Add($"copied {copied} != reported {reported} (more returned than reported)");
+        else if (copied < reported) problems.Add($"copied {copied} != reported {reported} (fewer returned than reported)");
+        if (sentinelStatus == SentinelModified) problems.Add("sentinel region was modified (write beyond the returned copied count, inside the allocation)");
+        else if (sentinelStatus == SentinelUnavailableConsumed) problems.Add("sentinel region unavailable: copied count consumed the sentinel record, so it could not be inspected");
+        if (serialized != (long)copied) problems.Add($"serialized rows {serialized} != copied {copied}");
         return problems;
-    }
-
-    internal static bool SentinelIntact(ReadOnlySpan<byte> tail)
-    {
-        foreach (byte b in tail) if (b != SentinelPattern) return false;
-        return true;
     }
 
     private static EventAccountingEvidence BuildEventAccounting(CpuType cpu, uint reported, uint recheck, uint hostLimit,
         uint allocationRecords, uint sentinelRecords, uint maxRequested, uint copied, byte[] tail, List<RawEvent> rows)
     {
-        bool intact = SentinelIntact(tail);
+        string sentinelStatus = ClassifySentinel(tail, sentinelRecords);
         var evidence = new EventAccountingEvidence
         {
             requestedConfiguration = cpu == CpuType.Nes
@@ -659,16 +671,18 @@ internal static class Program
             hostCapacityLimit = hostLimit,
             allocationRecords = allocationRecords,
             sentinelRecords = sentinelRecords,
+            requestedCapacityRecords = allocationRecords - sentinelRecords,
             maxCopyRequested = maxRequested,
             copiedCount = copied,
-            sentinelIntact = intact,
+            sentinelStatus = sentinelStatus,
+            sentinelBytesInspected = tail.Length,
             serializedRowCount = rows.Count,
             previousFrameRows = rows.Count(r => r.previousFrame),
             registerAccessRows = rows.Count(r => r.type == (int)DebugEventType.Register),
             debuggerGeneratedRows = rows.Count(r => r.type != (int)DebugEventType.Register),
         };
         foreach (var group in rows.GroupBy(r => ((DebugEventType)r.type).ToString())) evidence.rowsByType[group.Key] = group.Count();
-        evidence.inconsistencies = EvaluateEventAccounting(reported, recheck, hostLimit, maxRequested, copied, intact, rows.Count);
+        evidence.inconsistencies = EvaluateEventAccounting(reported, recheck, hostLimit, maxRequested, copied, sentinelStatus, rows.Count);
         evidence.consistent = evidence.inconsistencies.Count == 0;
         return evidence;
     }
@@ -722,25 +736,41 @@ internal static class Program
         {
             if (!l.Any(x => x.Contains(fragment, StringComparison.Ordinal))) throw new InvalidOperationException("Accounting problem not detected: " + label);
         }
-        Expect0(EvaluateEventAccounting(0, 0, limit, 1, 0, true, 0), "zero reported events");
-        Expect0(EvaluateEventAccounting(7, 7, limit, 8, 7, true, 7), "exact-sized events plus one sentinel");
-        ExpectHas(EvaluateEventAccounting(5, 5, limit, 6, 4, true, 4), "copied 4 != reported 5", "count mismatch");
-        ExpectHas(EvaluateEventAccounting(5, 6, limit, 6, 5, true, 5), "count changed", "recheck mismatch");
-        ExpectHas(EvaluateEventAccounting(5, 5, limit, 6, 6, true, 5), "copied 6 != reported 5", "more events than reported");
-        ExpectHas(EvaluateEventAccounting(5, 5, limit, 5, 7, true, 5), "exceeds requested maximum", "copy over request");
-        ExpectHas(EvaluateEventAccounting(limit + 1, limit + 1, limit, limit + 1, limit, true, (int)limit), "host limit", "excessive count");
-        ExpectHas(EvaluateEventAccounting(3, 3, limit, 4, 3, false, 3), "sentinel", "sentinel overwrite");
-        ExpectHas(EvaluateEventAccounting(3, 3, limit, 4, 3, true, 2), "serialized rows", "serialization mismatch");
-        if (!SentinelIntact(new byte[] { 0xA5, 0xA5, 0xA5 }) || SentinelIntact(new byte[] { 0xA5, 0x00, 0xA5 }) || !SentinelIntact(ReadOnlySpan<byte>.Empty))
-            throw new InvalidOperationException("Sentinel check wrong");
+        const string I = SentinelIntactInspected;
+        Expect0(EvaluateEventAccounting(0, 0, limit, 1, 0, I, 0), "zero reported events");
+        Expect0(EvaluateEventAccounting(7, 7, limit, 8, 7, I, 7), "exact-sized events plus one sentinel");
+        ExpectHas(EvaluateEventAccounting(5, 5, limit, 6, 4, I, 4), "fewer returned than reported", "count mismatch (short copy)");
+        ExpectHas(EvaluateEventAccounting(5, 6, limit, 6, 5, I, 5), "(growth)", "count growth between reads");
+        ExpectHas(EvaluateEventAccounting(5, 4, limit, 6, 5, I, 5), "(reduction)", "count reduction between reads");
+        ExpectHas(EvaluateEventAccounting(5, 5, limit, 6, 6, SentinelUnavailableConsumed, 5), "more returned than reported", "more events than reported");
+        ExpectHas(EvaluateEventAccounting(5, 5, limit, 6, 6, SentinelUnavailableConsumed, 5), "sentinel region unavailable", "copy consumed sentinel record");
+        ExpectHas(EvaluateEventAccounting(5, 5, limit, 5, 7, I, 5), "exceeds requested maximum", "copy over request");
+        ExpectHas(EvaluateEventAccounting(limit + 1, limit + 1, limit, limit + 1, limit, I, (int)limit), "host limit", "excessive count");
+        ExpectHas(EvaluateEventAccounting(3, 3, limit, 4, 3, SentinelModified, 3), "sentinel region was modified", "sentinel overwrite");
+        ExpectHas(EvaluateEventAccounting(3, 3, limit, 4, 3, I, 2), "serialized rows 2 != copied 3", "serialization shorter than copied");
+        ExpectHas(EvaluateEventAccounting(3, 3, limit, 4, 3, I, 4), "serialized rows 4 != copied 3", "serialization longer than copied");
+        // copied > reported with serialized == reported must still be rejected (strict copied == serialized contract).
+        ExpectHas(EvaluateEventAccounting(3, 3, limit, 5, 4, I, 3), "serialized rows 3 != copied 4", "serialized equals reported but not copied");
+        if (ClassifySentinel(new byte[] { 0xA5, 0xA5, 0xA5 }, 1) != SentinelIntactInspected
+            || ClassifySentinel(new byte[] { 0xA5, 0x00, 0xA5 }, 1) != SentinelModified
+            || ClassifySentinel(ReadOnlySpan<byte>.Empty, 1) != SentinelUnavailableConsumed
+            || ClassifySentinel(new byte[] { 0xA5 }, 0) != SentinelNotAllocated)
+            throw new InvalidOperationException("Sentinel classification wrong");
         var rows = new List<RawEvent> { new() { type = (int)DebugEventType.Nmi }, new() { type = (int)DebugEventType.Register }, new() { type = (int)DebugEventType.Register, previousFrame = true } };
         var ev = BuildEventAccounting(CpuType.Nes, 3, 3, limit, 4, 1, 4, 3, new byte[] { 0xA5, 0xA5 }, rows);
         if (!ev.consistent || ev.debuggerGeneratedRows != 1 || ev.registerAccessRows != 2 || ev.previousFrameRows != 1 || ev.rowsByType["Register"] != 2 || ev.serializedRowCount != 3)
             throw new InvalidOperationException("Event accounting row classification wrong");
         if (ev.effectiveConfigurationReadback != "UNSUPPORTED_NO_GETTER_IN_INTEROP" || ev.completeness != "NOT_ESTABLISHED")
             throw new InvalidOperationException("Event accounting must not claim readback or completeness");
+        if (ev.sentinelStatus != SentinelIntactInspected || ev.sentinelBytesInspected != 2 || ev.requestedCapacityRecords != 3)
+            throw new InvalidOperationException("Event accounting sentinel/capacity fields wrong");
         var bad = BuildEventAccounting(CpuType.Nes, 3, 3, limit, 4, 1, 4, 3, new byte[] { 0xA5, 0x01 }, rows);
-        if (bad.consistent || bad.sentinelIntact) throw new InvalidOperationException("Sentinel damage not detected");
+        if (bad.consistent || bad.sentinelStatus != SentinelModified) throw new InvalidOperationException("Sentinel damage not detected");
+        var consumed = BuildEventAccounting(CpuType.Nes, 3, 3, limit, 4, 1, 4, 4, Array.Empty<byte>(), rows);
+        if (consumed.consistent || consumed.sentinelStatus != SentinelUnavailableConsumed || consumed.sentinelBytesInspected != 0)
+            throw new InvalidOperationException("Consumed sentinel must be unavailable and inconsistent");
+        var zero = BuildEventAccounting(CpuType.Nes, 0, 0, limit, 1, 1, 1, 0, new byte[] { 0xA5 }, new List<RawEvent>());
+        if (!zero.consistent || zero.serializedRowCount != 0) throw new InvalidOperationException("Zero-event accounting wrong");
         void P(string[] a, bool ok, string? stop, bool acct, string label)
         {
             bool r = TryParseCaptureArgs(a, out string? s, out bool e);
@@ -1001,7 +1031,13 @@ internal static class Program
         public uint sentinelRecords { get; set; }
         public uint maxCopyRequested { get; set; }
         public uint copiedCount { get; set; }
-        public bool sentinelIntact { get; set; }
+        public string sentinelStatus { get; set; } = "NOT_ALLOCATED";
+        public int sentinelBytesInspected { get; set; }
+        public string sentinelDetects { get; set; } =
+            "count growth between the two count reads; a copy returning more than reported; writes beyond the returned copied count but inside the allocation (only if the sentinel was inspected)";
+        public string sentinelDoesNotDetect { get; set; } =
+            "writes beyond the allocated memory; omitted or hidden events; a consumed sentinel is reported UNAVAILABLE_CONSUMED, never intact";
+        public uint requestedCapacityRecords { get; set; }
         public int serializedRowCount { get; set; }
         public int previousFrameRows { get; set; }
         public int registerAccessRows { get; set; }
@@ -1011,7 +1047,7 @@ internal static class Program
         public List<string> inconsistencies { get; set; } = [];
         public string completeness { get; set; } = "NOT_ESTABLISHED";
         public string limitations { get; set; } =
-            "consistent=true means only that no inconsistency was observed; it is not evidence of complete guest activity. The interface has no truncation flag; the pre-filter event count and effective event configuration are not observable; pre-window events are not covered; the sentinel only shows the copy stayed within what it reported.";
+            "maxCopyRequested includes the sentinel record. consistent=true means only that no inconsistency was observed; it is not evidence of complete guest activity. The interface has no truncation flag; the pre-filter event count and effective event configuration are not observable; pre-window events are not covered; the sentinel only shows the copy stayed within what it reported.";
     }
 
     private sealed class WindowStep
