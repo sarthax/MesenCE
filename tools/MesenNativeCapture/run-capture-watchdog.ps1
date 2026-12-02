@@ -10,7 +10,8 @@ param(
     [Parameter(Mandatory = $true)][string]$OriginalFixture,
     [Parameter(Mandatory = $true)][string]$FixtureSha256,
     [Parameter(Mandatory = $true)][string]$OutputJson,
-    [ValidateRange(1, 600)][int]$TimeoutSeconds = 120
+    [ValidateRange(1, 600)][int]$TimeoutSeconds = 120,
+    [ValidateRange(-1, 311)][int]$StopScanline = -1
 )
 
 $ErrorActionPreference = "Stop"
@@ -55,9 +56,11 @@ $startInfo.FileName = $hostFull
 $startInfo.UseShellExecute = $false
 $startInfo.RedirectStandardOutput = $true
 $startInfo.RedirectStandardError = $true
-foreach ($argument in @(
+$captureArgs = @(
     "--capture", $coreFull, $CoreSha256, $Cpu, $fixtureFull, $FixtureSha256, $outputFull
-)) {
+)
+if ($StopScanline -ge 0) { $captureArgs += @("--stop-scanline", [string]$StopScanline) }
+foreach ($argument in $captureArgs) {
     [void]$startInfo.ArgumentList.Add($argument)
 }
 
