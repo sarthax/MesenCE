@@ -11,7 +11,8 @@ param(
     [Parameter(Mandatory = $true)][string]$FixtureSha256,
     [Parameter(Mandatory = $true)][string]$OutputJson,
     [ValidateRange(1, 600)][int]$TimeoutSeconds = 120,
-    [ValidateRange(-1, 311)][int]$StopScanline = -1
+    [ValidateRange(-1, 311)][int]$StopScanline = -1,
+    [switch]$EventAccounting
 )
 
 $ErrorActionPreference = "Stop"
@@ -60,6 +61,7 @@ $captureArgs = @(
     "--capture", $coreFull, $CoreSha256, $Cpu, $fixtureFull, $FixtureSha256, $outputFull
 )
 if ($StopScanline -ge 0) { $captureArgs += @("--stop-scanline", [string]$StopScanline) }
+if ($EventAccounting) { $captureArgs += "--event-accounting" }
 foreach ($argument in $captureArgs) {
     [void]$startInfo.ArgumentList.Add($argument)
 }
