@@ -3,7 +3,10 @@ using System.Runtime.InteropServices;
 namespace MesenNativeCapture;
 
 internal enum CpuType : byte { Snes = 0, Spc, NecDsp, Sa1, Gsu, Cx4, St018, Gameboy, Nes, Pce }
-internal enum MemoryType : int { NesInternalRam = 48, PceWorkRam = 59, None = 92 }
+internal enum MemoryType : int
+{
+    PceMemory = 10, NesInternalRam = 48, PcePrgRom = 58, PceWorkRam = 59, None = 92
+}
 internal enum MemoryOperationType : int { Read, Write, ExecOpCode, ExecOperand, DmaRead, DmaWrite, DummyRead, DummyWrite, PpuRenderingRead, Idle }
 internal enum DebugEventType : int { Register, Nmi, Irq, Breakpoint, BgColorChange, SpriteZeroHit, DmcDmaRead, DmaRead }
 internal enum StackFrameFlags : int { None = 0 }
@@ -123,6 +126,7 @@ internal static class AbiLayout
 
     internal static void Verify()
     {
+        CheckSize<AddressInfo>(8);
         CheckSize<MemoryOperationInfo>(16);
         CheckSize<DmaChannelConfig>(20);
         CheckSize<DebugEventInfo>(80);
@@ -149,6 +153,8 @@ internal static class AbiLayout
         CheckOffset<NesPpuStatePrefix>(nameof(NesPpuStatePrefix.FrameCount), 28);
         CheckOffset<PceVdcStatePrefix>(nameof(PceVdcStatePrefix.HorizontalClock), 4);
         CheckOffset<PceVdcStatePrefix>(nameof(PceVdcStatePrefix.Scanline), 6);
+        CheckOffset<AddressInfo>(nameof(AddressInfo.Address), 0);
+        CheckOffset<AddressInfo>(nameof(AddressInfo.Type), 4);
     }
 
     internal static void CheckSize<T>(int expected) where T : struct
@@ -193,6 +199,7 @@ internal static class Native
     [DllImport(Dll, CallingConvention = CallingConvention.StdCall)] internal static extern uint GetProgramCounter(CpuType cpuType, [MarshalAs(UnmanagedType.I1)] bool getInstPc);
     [DllImport(Dll, CallingConvention = CallingConvention.StdCall)] internal static extern uint GetMemorySize(MemoryType type);
     [DllImport(Dll, CallingConvention = CallingConvention.StdCall)] internal static extern byte GetMemoryValue(MemoryType type, uint address);
+    [DllImport(Dll, CallingConvention = CallingConvention.StdCall)] internal static extern AddressInfo GetAbsoluteAddress(AddressInfo relativeAddress);
     [DllImport(Dll, CallingConvention = CallingConvention.StdCall)] internal static extern void GetCpuState(IntPtr state, CpuType cpuType);
     [DllImport(Dll, CallingConvention = CallingConvention.StdCall)] internal static extern void GetPpuState(IntPtr state, CpuType cpuType);
     [DllImport(Dll, CallingConvention = CallingConvention.StdCall)] internal static extern IntPtr RegisterNotificationCallback(NotificationCallback callback);

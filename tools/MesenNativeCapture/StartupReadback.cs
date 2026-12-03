@@ -6,7 +6,8 @@ internal enum StartupRole { Nes, Pce }
 
 internal sealed record StartupMarkerSpec(
     StartupRole Role, string Fixture, string Marker, MemoryType Domain, uint Offset,
-    uint GuestAddress, uint WidthBytes, byte Expected, uint PcStart, uint PcEnd, string PcMapping);
+    uint GuestAddress, uint WidthBytes, byte Expected, uint PcStart, uint PcEnd, string PcMapping,
+    MemoryType? PcBackingDomain = null, int? PcBackingOffset = null);
 
 internal sealed record StartupReadbackDocument(
     string schema, string role, string fixtureIdentity, string markerIdentity, string domain,
@@ -15,6 +16,8 @@ internal sealed record StartupReadbackDocument(
     string startBoundaryIdentity, string endBoundaryIdentity, uint? programCounter,
     string pcWitnessStatus, string pcMapping, string sourceDeclaredMpr1Mapping,
     string runtimeMpr1Observed, string logicalAddressMappingStatus,
+    string markerBackingDomain, int? markerBackingOffset, string markerMappingStatus,
+    string pcBackingDomain, int? pcBackingOffset, string pcBackingStatus,
     string coldStartEvidence, string identityStatus, string readinessDisposition,
     string hostSha256, string coreSha256, string fixtureSha256, string captureSha256,
     string limitations);
@@ -30,7 +33,8 @@ internal static class StartupReadback
     internal static readonly StartupMarkerSpec Pce = new(
         StartupRole.Pce, "perf_fixture2", "ram:$2000=0xF2",
         MemoryType.PceWorkRam, 0x0000, 0x2000, 1, 0xF2, 0xE134, 0xE134,
-        "pinned PCE fixture label main_idle; Mesen GetProgramCounter(cpu,false) is assumed to report current instruction PC; source declares MPR1=$F8, runtime MPR is not observed");
+        "pinned PCE fixture label main_idle; Mesen GetProgramCounter(cpu,false) is assumed to report current instruction PC",
+        MemoryType.PcePrgRom, 0x0134);
 
     internal static StartupMarkerSpec ForRole(CpuType cpu) => cpu switch
     {
@@ -42,7 +46,8 @@ internal static class StartupReadback
     internal static StartupReadbackDocument Evaluate(
         StartupMarkerSpec spec, uint memorySize, byte? value, bool stoppedBefore, bool stoppedAfter,
         string startBoundaryIdentity, string endBoundaryIdentity, uint? pc, bool coldStart,
-        string hostSha256, string coreSha256, string fixtureSha256, string captureSha256)
+        string hostSha256, string coreSha256, string fixtureSha256, string captureSha256,
+        AddressInfo? markerTranslation = null, AddressInfo? pcTranslation = null)
     {
         bool range = memorySize > 0 && spec.Offset < memorySize &&
             spec.Offset <= uint.MaxValue - (spec.WidthBytes - 1) &&
@@ -56,16 +61,26 @@ internal static class StartupReadback
             string.Equals(startBoundaryIdentity, endBoundaryIdentity, StringComparison.Ordinal);
         bool identitiesValid = new[] { hostSha256, coreSha256, fixtureSha256, captureSha256 }
             .All(x => x.Length == 64 && x.All(Uri.IsHexDigit));
+        string markerMapStatus = spec.Role == StartupRole.Pce
+            ? ClassifyTranslation(markerTranslation, spec.Domain, checked((int)spec.Offset))
+            : "typed-domain-direct";
+        string pcMapStatus = spec.Role == StartupRole.Pce
+            ? ClassifyTranslation(pcTranslation, spec.PcBackingDomain, spec.PcBackingOffset)
+            : "not-required";
         string readiness = readStatus == "matched" && pcStatus == "post-marker-witness" &&
             stablePause && coldStart && identitiesValid &&
-            spec.Role != StartupRole.Pce ? "established-limited" :
+            (spec.Role != StartupRole.Pce ||
+             (markerMapStatus == "effective-backing-confirmed" && pcMapStatus == "effective-backing-confirmed"))
+            ? "established-limited" :
             readStatus is "unsupported" or "invalid-range" or "missing" ? "unavailable" : "ambiguous";
         return new StartupReadbackDocument(
             "mdi-startup-readback-v1", spec.Role.ToString().ToUpperInvariant(), spec.Fixture, spec.Marker,
             spec.Domain.ToString(), spec.Offset, spec.GuestAddress, spec.WidthBytes, spec.Expected, value, readStatus,
             memorySize, range, stoppedBefore, stoppedAfter, startBoundaryIdentity, endBoundaryIdentity, pc,
             pcStatus, spec.PcMapping, spec.Role == StartupRole.Pce ? "MPR1=$F8 (fixture source declaration)" : "not-applicable",
-            "NOT_OBSERVED", spec.Role == StartupRole.Pce ? "source-declared-only; logical $2000 correspondence not established" : "NES internal RAM domain offset correspondence",
+            "NOT_OBSERVED", spec.Role == StartupRole.Pce ? markerMapStatus : "NES internal RAM domain offset correspondence",
+            markerTranslation?.Type.ToString() ?? "NOT_OBSERVED", markerTranslation?.Address,
+            markerMapStatus, pcTranslation?.Type.ToString() ?? "NOT_OBSERVED", pcTranslation?.Address, pcMapStatus,
             coldStart ? "host-created emulator instance; initialized and loaded fixture before first resume" : "not-established",
             identitiesValid ? "valid-sha256-identities" : "missing-or-invalid-sha256-identity",
             readiness, hostSha256, coreSha256, fixtureSha256, captureSha256,
@@ -85,7 +100,8 @@ internal static class StartupReadback
         bool coldStart = value.coldStartEvidence != "not-established";
         string disposition = value.readStatus == "matched" && value.pcWitnessStatus == "post-marker-witness" &&
             stablePause && coldStart && identitiesValid &&
-            value.logicalAddressMappingStatus != "source-declared-only; logical $2000 correspondence not established"
+            (value.role != "PCE" ||
+             (value.markerMappingStatus == "effective-backing-confirmed" && value.pcBackingStatus == "effective-backing-confirmed"))
             ? "established-limited" :
             value.readStatus is "unsupported" or "invalid-range" or "missing" ? "unavailable" : "ambiguous";
         return value with
@@ -94,5 +110,15 @@ internal static class StartupReadback
             identityStatus = identitiesValid ? "valid-sha256-identities" : "missing-or-invalid-sha256-identity",
             readinessDisposition = disposition
         };
+    }
+
+    internal static string ClassifyTranslation(AddressInfo? translation, MemoryType? expectedDomain, int? expectedOffset)
+    {
+        if (translation is null) return "unsupported-translation";
+        if (expectedDomain is null || expectedOffset is null) return "unsupported-expectation";
+        if (translation.Value.Type == MemoryType.None || translation.Value.Address < 0) return "unmapped";
+        if (translation.Value.Type != expectedDomain.Value) return "wrong-backing-domain";
+        if (translation.Value.Address != expectedOffset.Value) return "wrong-backing-offset";
+        return "effective-backing-confirmed";
     }
 }

@@ -43,13 +43,22 @@ witness. It does not call `Step`, `ResumeExecution`, or any memory setter.
 The sidecar uses the exact source-derived steady-loop PCs at pinned source
 `775651628f7c7339f22200746d80114ca6ba0deb`: NES `$C04C` (`main_loop`, JMP to
 itself), PCE `$E134` (`main_idle`, BRA to itself). The PCE fixture source
-declares MPR1=`$F8`, but runtime MPR state is explicitly `NOT_OBSERVED`; the
-typed backing-memory read does not prove that logical address `$2000` maps there
-at runtime. A matching marker without the exact PC witness, cold-start record,
-and stable stopped-state checks is ambiguous, not readiness. PCE readiness
-remains ambiguous until runtime MPR mapping is independently observed; this
-host intentionally does not infer that mapping from the fixture source. Even
-`established-limited` does not qualify full initialization or gameplay.
+declares MPR1=`$F8`; the sidecar records that declaration separately and leaves
+numeric runtime MPR contents `NOT_OBSERVED`. When requested, the host uses the
+existing `GetAbsoluteAddress(AddressInfo)` export to resolve guest `$2000` and
+the observed PC through the current runtime translation. PCE readiness requires
+effective mappings `$2000 -> PceWorkRam:0` and `$E134 -> PcePrgRom:0x134`.
+Several numeric MPR banks may resolve to the same effective backing address;
+this proves the address mapping, not a specific MPR value. Missing or
+contradictory translations remain ambiguous.
+
+Interop is `AddressInfo __stdcall GetAbsoluteAddress(AddressInfo)`, with an
+8-byte sequential record (`int32 Address`, `int32 MemoryType`). The relevant
+values are `PceMemory=10`, `PcePrgRom=58`, and `PceWorkRam=59`. Translation is a
+lookup only; no memory setter, execution step, or resume is called. A matching
+marker without the exact PC witness, cold-start record, effective backing
+translations, and stable stopped-state checks is ambiguous, not readiness.
+Even `established-limited` does not qualify full initialization or gameplay.
 
 This is source-only host work: the sidecar/native ABI path has not been run
 against protected binaries. Native compatibility and Packet C remain HOLD.

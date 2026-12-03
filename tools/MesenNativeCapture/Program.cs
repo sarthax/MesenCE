@@ -182,6 +182,9 @@ internal static class Program
         Rejects(() => RequireStopNotice(new BreakNotice(BreakSource.CpuStep), BreakSource.PpuStep, true), "wrong stop reason");
         RequireStopNotice(new BreakNotice(BreakSource.PpuStep), BreakSource.PpuStep, true);
         Rejects(() => EnsureExports(name => name != "GetProfilerData"), "missing native export");
+        EnsureExports(name => name != "GetAbsoluteAddress");
+        Rejects(() => EnsureExports(name => name != "GetAbsoluteAddress", includeStartupReadback: true),
+            "missing optional address-translation export");
         Rejects(() => AbiLayout.CheckSize<ProfiledFunction>(55), "managed/native layout mismatch");
         VerifyDmaJsonRoundTrip();
         VerifyPartialOutputMetadata();
@@ -332,12 +335,25 @@ internal static class Program
                 byte? marker = memorySize > 0 && spec.Offset < memorySize
                     ? Native.GetMemoryValue(spec.Domain, spec.Offset) : null;
                 uint pc = Native.GetProgramCounter(cpu, false);
+                AddressInfo? markerTranslation = null;
+                AddressInfo? pcTranslation = null;
+                if (cpu == CpuType.Pce)
+                {
+                    markerTranslation = Native.GetAbsoluteAddress(new AddressInfo
+                    {
+                        Address = checked((int)spec.GuestAddress), Type = MemoryType.PceMemory
+                    });
+                    pcTranslation = Native.GetAbsoluteAddress(new AddressInfo
+                    {
+                        Address = checked((int)pc), Type = MemoryType.PceMemory
+                    });
+                }
                 bool stoppedAfter = Native.IsExecutionStopped();
                 Boundary afterRead = ObserveBoundary(cpu);
                 startupEvidence = StartupReadback.Evaluate(spec, memorySize, marker, stoppedBefore, stoppedAfter,
                     BoundaryIdentity(beforeRead), BoundaryIdentity(afterRead), pc, coldStart: true,
                     Hash(File.ReadAllBytes(Assembly.GetExecutingAssembly().Location)), expectedCoreHash.ToUpperInvariant(),
-                    expectedFixtureHash.ToUpperInvariant(), "");
+                    expectedFixtureHash.ToUpperInvariant(), "", markerTranslation, pcTranslation);
             }
             Native.ResetProfiler(cpu);
             inbox.Clear();
@@ -849,10 +865,23 @@ internal static class Program
     private static void StartupReadbackSelfTest()
     {
         if ((int)MemoryType.NesInternalRam != 48 || (int)MemoryType.PceWorkRam != 59 ||
+            (int)MemoryType.PceMemory != 10 || (int)MemoryType.PcePrgRom != 58 ||
             StartupReadback.ForRole(CpuType.Nes) != StartupReadback.Nes ||
             StartupReadback.ForRole(CpuType.Pce) != StartupReadback.Pce)
             throw new InvalidOperationException("Startup memory-domain enum or role mapping changed");
         Rejects(() => StartupReadback.ForRole(CpuType.Snes), "unsupported startup role");
+        if (Marshal.SizeOf<AddressInfo>() != 8 || Marshal.OffsetOf<AddressInfo>(nameof(AddressInfo.Type)).ToInt32() != 4)
+            throw new InvalidOperationException("AddressInfo ABI layout changed");
+        AddressInfo mirrorA = new() { Address = 0, Type = MemoryType.PceWorkRam };
+        AddressInfo mirrorB = new() { Address = 0, Type = MemoryType.PceWorkRam };
+        if (StartupReadback.ClassifyTranslation(mirrorA, MemoryType.PceWorkRam, 0) != "effective-backing-confirmed" ||
+            StartupReadback.ClassifyTranslation(mirrorB, MemoryType.PceWorkRam, 0) != "effective-backing-confirmed")
+            throw new InvalidOperationException("Mirrored PCE banks resolving to one backing location must be equivalent");
+        if (StartupReadback.ClassifyTranslation(new AddressInfo { Address = 0, Type = MemoryType.PcePrgRom }, MemoryType.PceWorkRam, 0) != "wrong-backing-domain" ||
+            StartupReadback.ClassifyTranslation(new AddressInfo { Address = 1, Type = MemoryType.PceWorkRam }, MemoryType.PceWorkRam, 0) != "wrong-backing-offset" ||
+            StartupReadback.ClassifyTranslation(new AddressInfo { Address = -1, Type = MemoryType.None }, MemoryType.PceWorkRam, 0) != "unmapped" ||
+            StartupReadback.ClassifyTranslation(null, MemoryType.PceWorkRam, 0) != "unsupported-translation")
+            throw new InvalidOperationException("Negative effective-address mapping controls failed");
         string h = new('A', 64), c = new('B', 64), f = new('C', 64), x = new('D', 64);
         var good = StartupReadback.Evaluate(StartupReadback.Nes, 0x800, 0xB1, true, true,
             "pause-a", "pause-a", 0xC04C, true, h, c, f, x);
@@ -876,16 +905,32 @@ internal static class Program
         };
         if (cases.Any(x => x.readinessDisposition == "established-limited"))
             throw new InvalidOperationException("Missing/ambiguous startup evidence was accepted");
+        AddressInfo markerBacking = new() { Address = 0, Type = MemoryType.PceWorkRam };
+        AddressInfo pcBacking = new() { Address = 0x134, Type = MemoryType.PcePrgRom };
         var pce = StartupReadback.BindCapture(StartupReadback.Evaluate(StartupReadback.Pce, 0x8000, 0xF2, true, true,
-            "p", "p", 0xE134, true, h, c, f, x), x);
+            "p", "p", 0xE134, true, h, c, f, x, markerBacking, pcBacking), x);
         using JsonDocument json = JsonDocument.Parse(StartupReadback.Serialize(pce));
         if (json.RootElement.GetProperty("fixtureSha256").GetString() != f ||
             json.RootElement.GetProperty("captureSha256").GetString() != x ||
             json.RootElement.GetProperty("guestAddress").GetUInt32() != 0x2000)
             throw new InvalidOperationException("Startup sidecar lost identity fields");
-        if (pce.readStatus != "matched" || pce.readinessDisposition == "established-limited" ||
+        if (pce.readStatus != "matched" || pce.readinessDisposition != "established-limited" ||
             pce.runtimeMpr1Observed != "NOT_OBSERVED")
-            throw new InvalidOperationException("Source-only PCE mapping must not establish guest-address readiness");
+            throw new InvalidOperationException("Effective backing translations should establish the limited PCE mapping witness without claiming numeric MPR");
+        var unresolvedPce = StartupReadback.BindCapture(StartupReadback.Evaluate(StartupReadback.Pce, 0x8000, 0xF2, true, true,
+            "p", "p", 0xE134, true, h, c, f, x), x);
+        var wrongDomainPce = StartupReadback.BindCapture(StartupReadback.Evaluate(StartupReadback.Pce, 0x8000, 0xF2, true, true,
+            "p", "p", 0xE134, true, h, c, f, x,
+            new AddressInfo { Address = 0, Type = MemoryType.PcePrgRom }, pcBacking), x);
+        var wrongOffsetPce = StartupReadback.BindCapture(StartupReadback.Evaluate(StartupReadback.Pce, 0x8000, 0xF2, true, true,
+            "p", "p", 0xE134, true, h, c, f, x,
+            new AddressInfo { Address = 1, Type = MemoryType.PceWorkRam }, pcBacking), x);
+        var wrongPcPce = StartupReadback.BindCapture(StartupReadback.Evaluate(StartupReadback.Pce, 0x8000, 0xF2, true, true,
+            "p", "p", 0xE134, true, h, c, f, x,
+            markerBacking, new AddressInfo { Address = 0x135, Type = MemoryType.PcePrgRom }), x);
+        if (new[] { unresolvedPce, wrongDomainPce, wrongOffsetPce, wrongPcPce }
+            .Any(x => x.readinessDisposition == "established-limited"))
+            throw new InvalidOperationException("Unresolved or contradictory PCE translation was accepted");
         var substituted = StartupReadback.BindCapture(good, "not-a-capture-digest");
         if (substituted.identityStatus != "missing-or-invalid-sha256-identity" ||
             substituted.readinessDisposition == "established-limited")
@@ -981,7 +1026,7 @@ internal static class Program
             "UnregisterNotificationCallback", "TakeEventSnapshot", "GetDebugEventCount",
             "GetDebugEvents", "SetEventViewerConfig", "GetProfilerData", "ResetProfiler"
         ];
-        if (includeStartupReadback) required = [.. required, "GetProgramCounter", "GetMemorySize", "GetMemoryValue"];
+        if (includeStartupReadback) required = [.. required, "GetProgramCounter", "GetMemorySize", "GetMemoryValue", "GetAbsoluteAddress"];
         string? missing = required.FirstOrDefault(name => !exists(name));
         if (missing is not null) throw new EntryPointNotFoundException(missing);
     }
