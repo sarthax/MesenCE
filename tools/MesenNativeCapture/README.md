@@ -33,6 +33,27 @@ dotnet run --project tools\MesenNativeCapture\MesenNativeCapture.csproj -c Relea
 dotnet run --project tools\MesenNativeCapture\MesenNativeCapture.csproj -c Release -- --validate-core bin\win-x64\Release\MesenCore.dll <core-sha256>
 ```
 
+Append `--startup-readback` to an explicitly requested capture to emit
+`<output>.startup-readback.json`. Without that flag the capture path and native
+export requirements are unchanged. The opt-in path reads only the typed backing
+domains (`NesInternalRam` 48 or `PceWorkRam` 59) while stopped, and records
+before/after pause-boundary identities plus a separate `GetProgramCounter`
+witness. It does not call `Step`, `ResumeExecution`, or any memory setter.
+
+The sidecar uses the exact source-derived steady-loop PCs at pinned source
+`775651628f7c7339f22200746d80114ca6ba0deb`: NES `$C04C` (`main_loop`, JMP to
+itself), PCE `$E134` (`main_idle`, BRA to itself). The PCE fixture source
+declares MPR1=`$F8`, but runtime MPR state is explicitly `NOT_OBSERVED`; the
+typed backing-memory read does not prove that logical address `$2000` maps there
+at runtime. A matching marker without the exact PC witness, cold-start record,
+and stable stopped-state checks is ambiguous, not readiness. PCE readiness
+remains ambiguous until runtime MPR mapping is independently observed; this
+host intentionally does not infer that mapping from the fixture source. Even
+`established-limited` does not qualify full initialization or gameplay.
+
+This is source-only host work: the sidecar/native ABI path has not been run
+against protected binaries. Native compatibility and Packet C remain HOLD.
+
 The MesenCE UI targets `net10.0`; this machine has no .NET 10 SDK/reference
 packs. The native core target builds independently. The host targets available
 .NET 9 and uses the C ABI from the pinned source.

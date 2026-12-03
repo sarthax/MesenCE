@@ -43,19 +43,20 @@ internal static class Program
     private static int Main(string[] args)
     {
         int exitCode = 0;
-        bool captureRequested = TryParseCaptureArgs(args, out string? stopScanlineText, out bool eventAccounting);
+        bool captureRequested = TryParseCaptureArgs(args, out string? stopScanlineText, out bool eventAccounting, out bool startupReadback);
         if (captureRequested) _capturePath = Path.GetFullPath(args[6]);
         try
         {
             if (args.Length == 1 && args[0] == "--self-test") exitCode = SelfTest();
             else if (args.Length == 3 && args[0] == "--validate-core") exitCode = ValidateCore(args[1], args[2]);
             else if (captureRequested) exitCode = Capture(args[1], args[2], args[3], args[4], args[5], args[6],
-                stopScanlineText is not null ? ParseStopScanline(stopScanlineText) : null, eventAccounting);
+                stopScanlineText is not null ? ParseStopScanline(stopScanlineText) : null, eventAccounting, startupReadback);
             else
             {
                 Console.Error.WriteLine("Usage: MesenNativeCapture --self-test");
                 Console.Error.WriteLine("   or: MesenNativeCapture --validate-core <core.dll> <core-sha256>");
                 Console.Error.WriteLine("   or: MesenNativeCapture --capture <core.dll> <core-sha256> <NES|PCE> <fixture> <fixture-sha256> <output.json> [--stop-scanline <n>] [--event-accounting]");
+                Console.Error.WriteLine("       append --startup-readback to write an opt-in .startup-readback.json sidecar");
                 exitCode = 2;
             }
         }
@@ -173,6 +174,7 @@ internal static class Program
         PceCpuAbiSelfTest();
         PceWindowSelfTest();
         EventAccountingSelfTest();
+        StartupReadbackSelfTest();
         Rejects(() => ValidateBoundary(
             new Boundary(1, 2, 3, 3, 4, 5, true, 6, 7, 8, 9, 10, true),
             new Boundary(1, 2, 3, 3, 4, 5, true, 6, 7, 8, 9, 11, true)), "unstable held boundary");
@@ -190,7 +192,7 @@ internal static class Program
         Directory.Delete(Path.GetDirectoryName(temp)!, true);
         if (JsonBytes(new { data = new string('x', (int)MaximumOutputBytes) }).Length <= MaximumOutputBytes)
             throw new InvalidOperationException("Output quota negative fixture did not exceed the cap");
-        Console.WriteLine("SELF_TEST_PASS: ABI layouts, identity rejection, lifecycle stop reasons, DMA JSON round-trip, partial metadata/output cap, CPU/bounds, export absence, incomplete copy, profiler capacity, atomic publication and overwrite refusal");
+        Console.WriteLine("SELF_TEST_PASS: ABI layouts, startup marker readback qualification/serialization, identity rejection, lifecycle stop reasons, DMA JSON round-trip, partial metadata/output cap, CPU/bounds, export absence, incomplete copy, profiler capacity, atomic publication and overwrite refusal");
         return 0;
     }
 
@@ -226,7 +228,7 @@ internal static class Program
         return 0;
     }
 
-    private static int Capture(string corePath, string expectedCoreHash, string cpuName, string fixturePath, string expectedFixtureHash, string outputPath, int? stopScanline = null, bool eventAccounting = false)
+    private static int Capture(string corePath, string expectedCoreHash, string cpuName, string fixturePath, string expectedFixtureHash, string outputPath, int? stopScanline = null, bool eventAccounting = false, bool startupReadback = false)
     {
         AbiLayout.Verify();
         CpuType cpu = ParseCpu(cpuName);
@@ -264,7 +266,7 @@ internal static class Program
         VerifyHash(stagedFixtureHash, expectedFixtureHash);
         _core = NativeLibrary.Load(stagedCore);
         _nativeDependencyIdentities = GetLoadedNativeDependencyIdentities();
-        EnsureExports(name => NativeLibrary.TryGetExport(_core, name, out _));
+        EnsureExports(name => NativeLibrary.TryGetExport(_core, name, out _), startupReadback);
         NativeLibrary.SetDllImportResolver(typeof(Native).Assembly, (_, _, _) => _core);
 
         var partial = new CaptureDocument
@@ -296,6 +298,7 @@ internal static class Program
             profiler = []
         };
 
+        StartupReadbackDocument? startupEvidence = null;
         try
         {
             Native.InitializeEmu(home, IntPtr.Zero, IntPtr.Zero, false, true, true, true);
@@ -320,6 +323,22 @@ internal static class Program
 
             partial.startStopReason = startupNotice!.Source.ToString();
             partial.start = ObserveBoundary(cpu);
+            if (startupReadback)
+            {
+                StartupMarkerSpec spec = StartupReadback.ForRole(cpu);
+                bool stoppedBefore = Native.IsExecutionStopped();
+                Boundary beforeRead = ObserveBoundary(cpu);
+                uint memorySize = Native.GetMemorySize(spec.Domain);
+                byte? marker = memorySize > 0 && spec.Offset < memorySize
+                    ? Native.GetMemoryValue(spec.Domain, spec.Offset) : null;
+                uint pc = Native.GetProgramCounter(cpu, false);
+                bool stoppedAfter = Native.IsExecutionStopped();
+                Boundary afterRead = ObserveBoundary(cpu);
+                startupEvidence = StartupReadback.Evaluate(spec, memorySize, marker, stoppedBefore, stoppedAfter,
+                    BoundaryIdentity(beforeRead), BoundaryIdentity(afterRead), pc, coldStart: true,
+                    Hash(File.ReadAllBytes(Assembly.GetExecutingAssembly().Location)), expectedCoreHash.ToUpperInvariant(),
+                    expectedFixtureHash.ToUpperInvariant(), "");
+            }
             Native.ResetProfiler(cpu);
             inbox.Clear();
             CaptureWindowEvidence? window = null;
@@ -438,6 +457,9 @@ internal static class Program
             byte[] json = BuildPartialEvidence(partial);
             bool partialOnly = partial.status == "PARTIAL_OUTPUT_CAP";
             WriteAtomic(partialOnly ? output + ".partial.json" : output, json);
+            if (startupEvidence is not null)
+                WriteAtomic(output + ".startup-readback.json",
+                    StartupReadback.Serialize(StartupReadback.BindCapture(startupEvidence, Hash(json))));
             _captureStatus = partial.status;
             _captureExitCode = partial.status == "CAPTURED_UNQUALIFIED" ? 0 : 3;
             Console.Error.WriteLine($"status={partial.status} events={copied}/{reported} profiler={functionCount}/{AbiLayout.ProfilerCapacity} output={output}");
@@ -618,19 +640,22 @@ internal static class Program
     private const byte SentinelPattern = 0xA5;
 
     // Accepts: --capture <6 args> [--stop-scanline <n>] [--event-accounting]; each optional flag at most once.
-    private static bool TryParseCaptureArgs(string[] args, out string? stopScanlineText, out bool eventAccounting)
+    private static bool TryParseCaptureArgs(string[] args, out string? stopScanlineText, out bool eventAccounting, out bool startupReadback)
     {
-        stopScanlineText = null; eventAccounting = false;
+        stopScanlineText = null; eventAccounting = false; startupReadback = false;
         if (args.Length < 7 || args[0] != "--capture") return false;
         int i = 7;
         while (i < args.Length)
         {
             if (args[i] == "--stop-scanline" && stopScanlineText is null && i + 1 < args.Length) { stopScanlineText = args[i + 1]; i += 2; }
             else if (args[i] == "--event-accounting" && !eventAccounting) { eventAccounting = true; i++; }
+            else if (args[i] == "--startup-readback" && !startupReadback) { startupReadback = true; i++; }
             else return false;
         }
         return true;
     }
+
+    private static string BoundaryIdentity(Boundary boundary) => Hash(JsonBytes(boundary));
 
     internal const string SentinelNotAllocated = "NOT_ALLOCATED";
     internal const string SentinelIntactInspected = "INTACT_INSPECTED";
@@ -805,7 +830,7 @@ internal static class Program
         if (!zero.consistent || zero.serializedRowCount != 0) throw new InvalidOperationException("Zero-event accounting wrong");
         void P(string[] a, bool ok, string? stop, bool acct, string label)
         {
-            bool r = TryParseCaptureArgs(a, out string? s, out bool e);
+            bool r = TryParseCaptureArgs(a, out string? s, out bool e, out _);
             if (r != ok || (ok && (s != stop || e != acct))) throw new InvalidOperationException("Capture arg parsing wrong: " + label);
         }
         string[] b = ["--capture", "c", "h", "NES", "f", "fh", "o"];
@@ -819,6 +844,56 @@ internal static class Program
         P([.. b, "--bogus"], false, null, false, "unknown flag");
         if (JsonSerializer.Serialize(new CaptureDocument()).Contains("eventAccounting", StringComparison.Ordinal))
             throw new InvalidOperationException("eventAccounting must be omitted when disabled");
+    }
+
+    private static void StartupReadbackSelfTest()
+    {
+        if ((int)MemoryType.NesInternalRam != 48 || (int)MemoryType.PceWorkRam != 59 ||
+            StartupReadback.ForRole(CpuType.Nes) != StartupReadback.Nes ||
+            StartupReadback.ForRole(CpuType.Pce) != StartupReadback.Pce)
+            throw new InvalidOperationException("Startup memory-domain enum or role mapping changed");
+        Rejects(() => StartupReadback.ForRole(CpuType.Snes), "unsupported startup role");
+        string h = new('A', 64), c = new('B', 64), f = new('C', 64), x = new('D', 64);
+        var good = StartupReadback.Evaluate(StartupReadback.Nes, 0x800, 0xB1, true, true,
+            "pause-a", "pause-a", 0xC04C, true, h, c, f, x);
+        if (good.readStatus != "matched" || good.readinessDisposition != "established-limited")
+            throw new InvalidOperationException("Correct synthetic startup evidence not accepted");
+        var wrong = StartupReadback.Evaluate(StartupReadback.Nes, 0x800, 0x00, true, true,
+            "pause-a", "pause-a", 0xC04C, true, h, c, f, x);
+        if (wrong.readStatus != "mismatched" || wrong.readinessDisposition == "established-limited")
+            throw new InvalidOperationException("Wrong marker accepted");
+        var cases = new[]
+        {
+            StartupReadback.Evaluate(StartupReadback.Nes, 0, null, true, true, "a", "a", 0xC04C, true, h, c, f, x),
+            StartupReadback.Evaluate(StartupReadback.Nes, 0x10, null, true, true, "a", "a", 0xC04C, true, h, c, f, x),
+            StartupReadback.Evaluate(StartupReadback.Nes, 0x10, 0xB1, true, true, "a", "a", null, true, h, c, f, x),
+            StartupReadback.Evaluate(StartupReadback.Nes, 0x10, 0xB1, true, true, "a", "a", 0xC03D, true, h, c, f, x),
+            StartupReadback.Evaluate(StartupReadback.Nes, 0x10, 0xB1, true, true, "a", "a", 0xC04C, false, h, c, f, x),
+            StartupReadback.Evaluate(StartupReadback.Nes, 0x10, 0xB1, true, true, "a", "b", 0xC04C, true, h, c, f, x),
+            StartupReadback.Evaluate(StartupReadback.Nes, 0x10, 0xB1, true, false, "a", "a", 0xC04C, true, h, c, f, x),
+            StartupReadback.Evaluate(StartupReadback.Nes, 0x10, 0xB1, true, true, "", "", 0xC04C, true, h, c, f, x),
+            StartupReadback.Evaluate(StartupReadback.Nes, 0x10, 0xB1, true, true, "a", "a", 0xC04C, false, h, c, f, x)
+        };
+        if (cases.Any(x => x.readinessDisposition == "established-limited"))
+            throw new InvalidOperationException("Missing/ambiguous startup evidence was accepted");
+        var pce = StartupReadback.BindCapture(StartupReadback.Evaluate(StartupReadback.Pce, 0x8000, 0xF2, true, true,
+            "p", "p", 0xE134, true, h, c, f, x), x);
+        using JsonDocument json = JsonDocument.Parse(StartupReadback.Serialize(pce));
+        if (json.RootElement.GetProperty("fixtureSha256").GetString() != f ||
+            json.RootElement.GetProperty("captureSha256").GetString() != x ||
+            json.RootElement.GetProperty("guestAddress").GetUInt32() != 0x2000)
+            throw new InvalidOperationException("Startup sidecar lost identity fields");
+        if (pce.readStatus != "matched" || pce.readinessDisposition == "established-limited" ||
+            pce.runtimeMpr1Observed != "NOT_OBSERVED")
+            throw new InvalidOperationException("Source-only PCE mapping must not establish guest-address readiness");
+        var substituted = StartupReadback.BindCapture(good, "not-a-capture-digest");
+        if (substituted.identityStatus != "missing-or-invalid-sha256-identity" ||
+            substituted.readinessDisposition == "established-limited")
+            throw new InvalidOperationException("Capture identity substitution was accepted");
+        string[] args = ["--capture", "c", "h", "NES", "f", "fh", "o"];
+        if (!TryParseCaptureArgs(args, out _, out _, out bool requested) || requested ||
+            !TryParseCaptureArgs([.. args, "--startup-readback"], out _, out _, out requested) || !requested)
+            throw new InvalidOperationException("Default/opt-in startup argument behavior changed");
     }
 
     private static bool ValidateBoundary(Boundary? expected, Boundary? observed)
@@ -896,7 +971,7 @@ internal static class Program
             throw new InvalidOperationException("Capped partial output lost observation metadata");
     }
 
-    private static void EnsureExports(Func<string, bool> exists)
+    private static void EnsureExports(Func<string, bool> exists, bool includeStartupReadback = false)
     {
         string[] required =
         [
@@ -906,6 +981,7 @@ internal static class Program
             "UnregisterNotificationCallback", "TakeEventSnapshot", "GetDebugEventCount",
             "GetDebugEvents", "SetEventViewerConfig", "GetProfilerData", "ResetProfiler"
         ];
+        if (includeStartupReadback) required = [.. required, "GetProgramCounter", "GetMemorySize", "GetMemoryValue"];
         string? missing = required.FirstOrDefault(name => !exists(name));
         if (missing is not null) throw new EntryPointNotFoundException(missing);
     }
