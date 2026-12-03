@@ -33,6 +33,46 @@ dotnet run --project tools\MesenNativeCapture\MesenNativeCapture.csproj -c Relea
 dotnet run --project tools\MesenNativeCapture\MesenNativeCapture.csproj -c Release -- --validate-core bin\win-x64\Release\MesenCore.dll <core-sha256>
 ```
 
+Append `--startup-readback` to an explicitly requested capture to emit
+`<output>.startup-readback.json`. Without that flag the capture path and native
+export requirements are unchanged. The opt-in path reads only the typed backing
+domains (`NesInternalRam` 48 or `PceWorkRam` 59) while stopped, and records
+before/after pause-boundary identities plus a separate `GetProgramCounter`
+witness. It does not call `Step`, `ResumeExecution`, or any memory setter.
+
+`--startup-readback` is observational and preserves the existing one-step
+capture behavior even when its startup disposition is unavailable or ambiguous.
+Use the separate `--startup-gate` flag to require pre-step eligibility. This
+flag implies readback; failed, missing, or ambiguous evidence writes a
+`STARTUP_REFUSED` `.partial.json` and an unbound startup sidecar, returns refusal
+status, and does not request `Native.Step`. Refusal records have
+`stepRequested=false`, an explicit no-step disposition, and no capture digest.
+Eligible runs bind the sidecar to the actual completed or partial capture bytes
+after those bytes are written.
+
+The sidecar uses the exact source-derived steady-loop PCs at pinned source
+`775651628f7c7339f22200746d80114ca6ba0deb`: NES `$C04C` (`main_loop`, JMP to
+itself), PCE `$E134` (`main_idle`, BRA to itself). The PCE fixture source
+declares MPR1=`$F8`; the sidecar records that declaration separately and leaves
+numeric runtime MPR contents `NOT_OBSERVED`. When requested, the host uses the
+existing `GetAbsoluteAddress(AddressInfo)` export to resolve guest `$2000` and
+the observed PC through the current runtime translation. PCE readiness requires
+effective mappings `$2000 -> PceWorkRam:0` and `$E134 -> PcePrgRom:0x134`.
+Several numeric MPR banks may resolve to the same effective backing address;
+this proves the address mapping, not a specific MPR value. Missing or
+contradictory translations remain ambiguous.
+
+Interop is `AddressInfo __stdcall GetAbsoluteAddress(AddressInfo)`, with an
+8-byte sequential record (`int32 Address`, `int32 MemoryType`). The relevant
+values are `PceMemory=10`, `PcePrgRom=58`, and `PceWorkRam=59`. Translation is a
+lookup only; no memory setter, execution step, or resume is called. A matching
+marker without the exact PC witness, cold-start record, effective backing
+translations, and stable stopped-state checks is ambiguous, not readiness.
+Even `established-limited` does not qualify full initialization or gameplay.
+
+This is source-only host work: the sidecar/native ABI path has not been run
+against protected binaries. Native compatibility and Packet C remain HOLD.
+
 The MesenCE UI targets `net10.0`; this machine has no .NET 10 SDK/reference
 packs. The native core target builds independently. The host targets available
 .NET 9 and uses the C ABI from the pinned source.
