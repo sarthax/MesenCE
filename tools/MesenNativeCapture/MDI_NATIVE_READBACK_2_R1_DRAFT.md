@@ -106,18 +106,21 @@ It does not require a future capture digest. Until capture output exists,
 `captureSha256` is omitted and the sidecar identifies itself as
 `NOT_BOUND_PRESTEP`; no synthetic digest is supplied.
 
-An ineligible strict gate writes a bounded `STARTUP_REFUSED` partial receipt and
-an unbound startup sidecar, records `stepRequested=false` and
-`NOT_REQUESTED_STARTUP_GATE_REFUSED`, and returns without calling
-`Native.Step`. The refusal does not produce a completed-capture qualification.
-If a capture or partial capture is written after an eligible gate, the sidecar
-is then bound to the SHA-256 of the actual serialized output.
+An ineligible strict gate writes a bounded `STARTUP_REFUSED` partial receipt
+and, when readback evidence was obtained, an unbound startup sidecar. If the
+read itself fails before evidence can be formed, the partial receipt records
+that failure and that the sidecar was unavailable. Refusal records
+`stepRequested=false` and `NOT_REQUESTED_STARTUP_GATE_REFUSED`, and returns
+without calling `Native.Step`; it does not produce a completed-capture
+qualification. If a capture or partial capture is written after an eligible
+gate, the sidecar is then bound to the SHA-256 of the actual serialized output.
 
 Synthetic controls exercise eligible and refused gates, including missing
 marker, wrong PC, incorrect/missing mapping, unstable pause, missing cold-start
 evidence, no-step refusal serialization, no fabricated digest, final digest
 binding, and unchanged observational/default behavior.
 
-**R2 host implementation:** pending independent review. Native operational
+**R2 host implementation:** `d694e383d4ba7a5ae811f8cfe2569b63b1f9c766`.
+Independent review of that exact implementation head — GO. Native operational
 qualification remains HOLD; no native execution or fixture generation was
 performed.
