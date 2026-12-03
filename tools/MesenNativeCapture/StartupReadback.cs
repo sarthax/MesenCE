@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace MesenNativeCapture;
 
@@ -18,8 +19,11 @@ internal sealed record StartupReadbackDocument(
     string runtimeMpr1Observed, string logicalAddressMappingStatus,
     string markerBackingDomain, int? markerBackingOffset, string markerMappingStatus,
     string pcBackingDomain, int? pcBackingOffset, string pcBackingStatus,
-    string coldStartEvidence, string identityStatus, string readinessDisposition,
-    string hostSha256, string coreSha256, string fixtureSha256, string captureSha256,
+    string coldStartEvidence, string identityStatus, string preStepEligibility,
+    string preStepFailureReasons, string captureBindingStatus, string captureStepDisposition,
+    string readinessDisposition,
+    string hostSha256, string coreSha256, string fixtureSha256,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? captureSha256,
     string limitations);
 
 internal static class StartupReadback
@@ -46,7 +50,7 @@ internal static class StartupReadback
     internal static StartupReadbackDocument Evaluate(
         StartupMarkerSpec spec, uint memorySize, byte? value, bool stoppedBefore, bool stoppedAfter,
         string startBoundaryIdentity, string endBoundaryIdentity, uint? pc, bool coldStart,
-        string hostSha256, string coreSha256, string fixtureSha256, string captureSha256,
+        string hostSha256, string coreSha256, string fixtureSha256,
         AddressInfo? markerTranslation = null, AddressInfo? pcTranslation = null)
     {
         bool range = memorySize > 0 && spec.Offset < memorySize &&
@@ -59,7 +63,7 @@ internal static class StartupReadback
         bool stablePause = stoppedBefore && stoppedAfter &&
             !string.IsNullOrWhiteSpace(startBoundaryIdentity) &&
             string.Equals(startBoundaryIdentity, endBoundaryIdentity, StringComparison.Ordinal);
-        bool identitiesValid = new[] { hostSha256, coreSha256, fixtureSha256, captureSha256 }
+        bool inputIdentitiesValid = new[] { hostSha256, coreSha256, fixtureSha256 }
             .All(x => x.Length == 64 && x.All(Uri.IsHexDigit));
         string markerMapStatus = spec.Role == StartupRole.Pce
             ? ClassifyTranslation(markerTranslation, spec.Domain, checked((int)spec.Offset))
@@ -67,12 +71,17 @@ internal static class StartupReadback
         string pcMapStatus = spec.Role == StartupRole.Pce
             ? ClassifyTranslation(pcTranslation, spec.PcBackingDomain, spec.PcBackingOffset)
             : "not-required";
-        string readiness = readStatus == "matched" && pcStatus == "post-marker-witness" &&
-            stablePause && coldStart && identitiesValid &&
-            (spec.Role != StartupRole.Pce ||
-             (markerMapStatus == "effective-backing-confirmed" && pcMapStatus == "effective-backing-confirmed"))
-            ? "established-limited" :
-            readStatus is "unsupported" or "invalid-range" or "missing" ? "unavailable" : "ambiguous";
+        var failures = new List<string>();
+        if (readStatus != "matched") failures.Add("marker-" + readStatus);
+        if (pcStatus != "post-marker-witness") failures.Add("pc-" + pcStatus);
+        if (!stablePause) failures.Add("paused-state-unstable-or-unobserved");
+        if (!coldStart) failures.Add("cold-start-not-established");
+        if (!inputIdentitiesValid) failures.Add("input-identity-missing-or-invalid");
+        if (spec.Role == StartupRole.Pce && markerMapStatus != "effective-backing-confirmed")
+            failures.Add("marker-mapping-" + markerMapStatus);
+        if (spec.Role == StartupRole.Pce && pcMapStatus != "effective-backing-confirmed")
+            failures.Add("pc-mapping-" + pcMapStatus);
+        string eligibility = failures.Count == 0 ? "ELIGIBLE" : "INELIGIBLE";
         return new StartupReadbackDocument(
             "mdi-startup-readback-v1", spec.Role.ToString().ToUpperInvariant(), spec.Fixture, spec.Marker,
             spec.Domain.ToString(), spec.Offset, spec.GuestAddress, spec.WidthBytes, spec.Expected, value, readStatus,
@@ -82,35 +91,44 @@ internal static class StartupReadback
             markerTranslation?.Type.ToString() ?? "NOT_OBSERVED", markerTranslation?.Address,
             markerMapStatus, pcTranslation?.Type.ToString() ?? "NOT_OBSERVED", pcTranslation?.Address, pcMapStatus,
             coldStart ? "host-created emulator instance; initialized and loaded fixture before first resume" : "not-established",
-            identitiesValid ? "valid-sha256-identities" : "missing-or-invalid-sha256-identity",
-            readiness, hostSha256, coreSha256, fixtureSha256, captureSha256,
+            inputIdentitiesValid ? "valid-input-sha256-identities" : "missing-or-invalid-input-sha256-identity",
+            eligibility, string.Join("; ", failures), "NOT_BOUND_PRESTEP", "NOT_REQUESTED_YET",
+            "NOT_FINALIZED_NO_CAPTURE", hostSha256, coreSha256, fixtureSha256, null,
             "Marker equality alone is not readiness. Limited readiness does not establish complete initialization, event completeness, timing parity, gameplay correctness, retained-frame identity, or runtime PCE MPR mapping.");
     }
+
+    internal static bool ShouldRequestStep(bool strictStartupGate, StartupReadbackDocument? evidence) =>
+        !strictStartupGate || evidence?.preStepEligibility == "ELIGIBLE";
 
     internal static byte[] Serialize(StartupReadbackDocument value) =>
         JsonSerializer.SerializeToUtf8Bytes(value, new JsonSerializerOptions { WriteIndented = true });
 
-    internal static StartupReadbackDocument BindCapture(StartupReadbackDocument value, string captureSha256)
+    internal static StartupReadbackDocument BindCapture(
+        StartupReadbackDocument value, string captureSha256, string captureStepDisposition = "CAPTURE_OUTPUT_BOUND")
     {
         bool identitiesValid = new[] { value.hostSha256, value.coreSha256, value.fixtureSha256, captureSha256 }
             .All(x => x.Length == 64 && x.All(Uri.IsHexDigit));
-        bool stablePause = value.stoppedBefore && value.stoppedAfter &&
-            !string.IsNullOrWhiteSpace(value.startBoundaryIdentity) &&
-            string.Equals(value.startBoundaryIdentity, value.endBoundaryIdentity, StringComparison.Ordinal);
-        bool coldStart = value.coldStartEvidence != "not-established";
-        string disposition = value.readStatus == "matched" && value.pcWitnessStatus == "post-marker-witness" &&
-            stablePause && coldStart && identitiesValid &&
-            (value.role != "PCE" ||
-             (value.markerMappingStatus == "effective-backing-confirmed" && value.pcBackingStatus == "effective-backing-confirmed"))
+        string disposition = value.preStepEligibility == "ELIGIBLE" && identitiesValid
             ? "established-limited" :
             value.readStatus is "unsupported" or "invalid-range" or "missing" ? "unavailable" : "ambiguous";
         return value with
         {
             captureSha256 = captureSha256,
             identityStatus = identitiesValid ? "valid-sha256-identities" : "missing-or-invalid-sha256-identity",
+            captureBindingStatus = identitiesValid ? "CAPTURE_SHA256_BOUND" : "CAPTURE_SHA256_INVALID",
+            captureStepDisposition = captureStepDisposition,
             readinessDisposition = disposition
         };
     }
+
+    internal static StartupReadbackDocument RefuseBeforeStep(StartupReadbackDocument value) =>
+        value with
+        {
+            captureBindingStatus = "NOT_CAPTURED_STARTUP_GATE_REFUSED",
+            captureStepDisposition = "NOT_REQUESTED_STARTUP_GATE_REFUSED",
+            readinessDisposition = value.readStatus is "unsupported" or "invalid-range" or "missing"
+                ? "unavailable" : "ambiguous"
+        };
 
     internal static string ClassifyTranslation(AddressInfo? translation, MemoryType? expectedDomain, int? expectedOffset)
     {

@@ -40,6 +40,16 @@ domains (`NesInternalRam` 48 or `PceWorkRam` 59) while stopped, and records
 before/after pause-boundary identities plus a separate `GetProgramCounter`
 witness. It does not call `Step`, `ResumeExecution`, or any memory setter.
 
+`--startup-readback` is observational and preserves the existing one-step
+capture behavior even when its startup disposition is unavailable or ambiguous.
+Use the separate `--startup-gate` flag to require pre-step eligibility. This
+flag implies readback; failed, missing, or ambiguous evidence writes a
+`STARTUP_REFUSED` `.partial.json` and an unbound startup sidecar, returns refusal
+status, and does not request `Native.Step`. Refusal records have
+`stepRequested=false`, an explicit no-step disposition, and no capture digest.
+Eligible runs bind the sidecar to the actual completed or partial capture bytes
+after those bytes are written.
+
 The sidecar uses the exact source-derived steady-loop PCs at pinned source
 `775651628f7c7339f22200746d80114ca6ba0deb`: NES `$C04C` (`main_loop`, JMP to
 itself), PCE `$E134` (`main_idle`, BRA to itself). The PCE fixture source

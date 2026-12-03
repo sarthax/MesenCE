@@ -91,3 +91,33 @@ authorized operational qualification.
 The host build output and host source revision must not be represented as the
 native core source identity or as `b49064b…`; the native core source remains
 `775651628f7c7339f22200746d80114ca6ba0deb`.
+
+## R2 — Pre-step strict startup gate
+
+`--startup-readback` remains observational: an unavailable or ambiguous
+disposition does not change its existing capture-step behavior. The separate
+`--startup-gate` option implies readback and requires pre-step eligibility
+before requesting `Native.Step`.
+
+Pre-step eligibility is computed from the marker result, source-derived PC
+witness, effective PCE marker/PC translations, cold-start evidence, exact host,
+core and fixture input digests, and stable stopped-state boundary identities.
+It does not require a future capture digest. Until capture output exists,
+`captureSha256` is omitted and the sidecar identifies itself as
+`NOT_BOUND_PRESTEP`; no synthetic digest is supplied.
+
+An ineligible strict gate writes a bounded `STARTUP_REFUSED` partial receipt and
+an unbound startup sidecar, records `stepRequested=false` and
+`NOT_REQUESTED_STARTUP_GATE_REFUSED`, and returns without calling
+`Native.Step`. The refusal does not produce a completed-capture qualification.
+If a capture or partial capture is written after an eligible gate, the sidecar
+is then bound to the SHA-256 of the actual serialized output.
+
+Synthetic controls exercise eligible and refused gates, including missing
+marker, wrong PC, incorrect/missing mapping, unstable pause, missing cold-start
+evidence, no-step refusal serialization, no fabricated digest, final digest
+binding, and unchanged observational/default behavior.
+
+**R2 host implementation:** pending independent review. Native operational
+qualification remains HOLD; no native execution or fixture generation was
+performed.
