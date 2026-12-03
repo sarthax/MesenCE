@@ -1,10 +1,10 @@
 # MDI-NATIVE-READBACK-2-R1 — PCE effective mapping witness
 
-**Status:** host-side source qualification complete; native operational qualification remains HOLD.  
-**Host implementation:** `591e76d8c74dec1afd93fca54b1b794cb2e82ca4` (successor of accepted `936fd106741f57b432f4be3a676d7fcc7014b071`).  
-**Host source identity:** this MesenCE repository commit, separately identified from the native core source below.  
-**Native core source:** MesenCE `775651628f7c7339f22200746d80114ca6ba0deb` (unchanged).  
-**Fixture source:** NES2PCE `main` `e3d05e9bc618f3006a4c4e539d17537e9d2c3c03`.  
+**Status:** host-side source qualification complete; native operational qualification remains HOLD.
+**Host implementation:** `591e76d8c74dec1afd93fca54b1b794cb2e82ca4` (successor of accepted `936fd106741f57b432f4be3a676d7fcc7014b071`).
+**Host source identity:** this MesenCE repository commit, separately identified from the native core source below.
+**Native core source:** MesenCE `775651628f7c7339f22200746d80114ca6ba0deb` (unchanged).
+**Fixture source:** NES2PCE `main` `e3d05e9bc618f3006a4c4e539d17537e9d2c3c03`.
 **MesenCE development identity:** `nes2pce/dev` `df7e8f5d74bd7c315d1cfc3f67f6a05b58ae79ec`.
 
 ## Decision
