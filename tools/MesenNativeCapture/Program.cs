@@ -193,6 +193,11 @@ internal static class Program
         WriteAtomic(temp, "{}"u8.ToArray());
         if (File.ReadAllText(temp) != "{}") throw new InvalidOperationException("Atomic output publication content mismatch");
         Rejects(() => WriteAtomic(temp, "overwrite"u8.ToArray()), "refuse output overwrite");
+        string sidecarProbe = Path.Combine(Path.GetDirectoryName(temp)!, "sidecar-probe.json");
+        WriteAtomic(sidecarProbe + ".startup-readback.json", "{}"u8.ToArray());
+        EnsureFreshOutputPath(sidecarProbe, startupSidecarRequested: false);
+        Rejects(() => EnsureFreshOutputPath(sidecarProbe, startupSidecarRequested: true),
+            "refuse existing sidecar only when readback is requested");
         Directory.Delete(Path.GetDirectoryName(temp)!, true);
         if (JsonBytes(new { data = new string('x', (int)MaximumOutputBytes) }).Length <= MaximumOutputBytes)
             throw new InvalidOperationException("Output quota negative fixture did not exceed the cap");
@@ -250,7 +255,7 @@ internal static class Program
         VerifyPeX64(core);
         VerifyHash(Hash(File.ReadAllBytes(core)), expectedCoreHash);
         VerifyHash(Hash(File.ReadAllBytes(fixture)), expectedFixtureHash);
-        EnsureFreshOutputPath(output);
+        EnsureFreshOutputPath(output, startupReadback || strictStartupGate);
 
         string staged = output + ".inputs";
         if (Directory.Exists(staged)) throw new IOException("Staged input directory already exists; use a fresh attempt destination");
@@ -1194,10 +1199,11 @@ internal static class Program
             throw new InvalidDataException("SHA-256 identity mismatch");
     }
 
-    private static void EnsureFreshOutputPath(string output)
+    private static void EnsureFreshOutputPath(string output, bool startupSidecarRequested = false)
     {
         if (File.Exists(output) || File.Exists(output + ".partial.json") ||
-            File.Exists(output + ".host-run.json") || File.Exists(output + ".startup-readback.json"))
+            File.Exists(output + ".host-run.json") ||
+            (startupSidecarRequested && File.Exists(output + ".startup-readback.json")))
             throw new IOException("Output path already exists; use a fresh attempt destination");
     }
 
