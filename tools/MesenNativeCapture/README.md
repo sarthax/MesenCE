@@ -1,5 +1,51 @@
 # MesenCE native capture host (MDI-1B)
 
+## Capture watchdog runtime
+
+`run-capture-watchdog.ps1` supports **PowerShell 7.2 or later (`pwsh.exe`)**
+only. It relies on `ProcessStartInfo.ArgumentList` for lossless argument
+forwarding and `Process.Kill(true)` for bounded process-tree cleanup. Windows
+PowerShell 5.1 on .NET Framework does not provide these APIs and is explicitly
+unsupported; the watchdog must fail closed rather than fall back to a
+single-string argument command or child-only termination. PowerShell 7 must be
+present on the selected operational machine before invoking the wrapper. No
+PowerShell installation or runtime upgrade is performed by this script.
+The watchdog synthetic subprocess suite has been qualified with portable
+PowerShell 7.4.22. PowerShell 7.6.0 portable failed during startup on the
+currently selected Windows build with a CET compatibility fatal error; do not
+select that runtime on this machine. Windows PowerShell 5.1 remains unsupported.
+
+The watchdog's optional `-StartupGate` switch appends exactly one
+`--startup-gate` argument. When omitted, the legacy capture argument vector is
+unchanged. The watchdog receipt records the effective argument vector and
+whether strict startup gating was requested.
+
+The Packet C wrapper parameter contract is:
+
+```powershell
+& '<pwsh-7.2+-executable>' -NoProfile -File '<run-capture-watchdog.ps1>' `
+  -HostExe '<approved-host.exe>' -HostSha256 '<host-sha256>' `
+  -AssemblySha256 '<assembly-sha256>' -DepsSha256 '<deps-sha256>' `
+  -RuntimeConfigSha256 '<runtimeconfig-sha256>' `
+  -CoreDll '<approved-core.dll>' -CoreSha256 '<core-sha256>' `
+  -Cpu NES -OriginalFixture '<approved-fixture.nes>' `
+  -FixtureSha256 '<fixture-sha256>' -OutputJson '<fresh-capture.json>' `
+  -TimeoutSeconds 120 -StopScanline 250 -EventAccounting -StartupGate
+```
+
+For PCE, use `-Cpu PCE`, the approved PCE fixture/output, and the fixed
+`-StopScanline 260`. The wrapper maps these to the host vector in this order:
+`--capture <core> <core-sha256> <cpu> <fixture> <fixture-sha256> <capture>`,
+then `--stop-scanline <target>`, `--event-accounting`, and (when requested)
+one `--startup-gate`. Do not invoke the wrapper under Windows PowerShell 5.1.
+
+Run the offline synthetic watchdog controls with:
+
+```powershell
+& '<pwsh-7.2+-executable>' -NoProfile -File `
+  tools\MesenNativeCapture\tests\run-capture-watchdog-synthetic.ps1
+```
+
 This standalone Windows x64 host loads one exact `MesenCore.dll`, owns that
 emulator instance from initialization through release, and writes one bounded
 JSON evidence file. It does not attach to another process or provide a socket,
