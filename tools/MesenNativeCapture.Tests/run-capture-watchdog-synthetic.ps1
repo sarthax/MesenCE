@@ -1,17 +1,77 @@
 param(
-    [string]$WatchdogPath = (Join-Path $PSScriptRoot "..\run-capture-watchdog.ps1"),
-    [string]$EvidenceRoot = (Join-Path ([IO.Path]::GetTempPath()) ("mdi-watchdog-synthetic-" + [guid]::NewGuid().ToString("N")))
+    [string]$WatchdogPath = (Join-Path $PSScriptRoot "..\MesenNativeCapture\run-capture-watchdog.ps1"),
+    [string]$EvidenceRoot = (Join-Path ([IO.Path]::GetTempPath()) ("mdi-watchdog-synthetic-" + [guid]::NewGuid().ToString("N"))),
+    [switch]$Inner,
+    [ValidateRange(30, 600)][int]$OuterTimeoutSeconds = 180
 )
 
 $ErrorActionPreference = "Stop"
 $WatchdogPath = [IO.Path]::GetFullPath($WatchdogPath)
 $EvidenceRoot = [IO.Path]::GetFullPath($EvidenceRoot)
-if (Test-Path -LiteralPath $EvidenceRoot) { throw "Evidence root already exists: $EvidenceRoot" }
 if ($PSVersionTable.PSVersion.Major -lt 7 -or
     ($PSVersionTable.PSVersion.Major -eq 7 -and $PSVersionTable.PSVersion.Minor -lt 2)) {
     throw "Synthetic watchdog suite requires PowerShell 7.2 or later."
 }
-New-Item -ItemType Directory -Path $EvidenceRoot | Out-Null
+if (-not $Inner) {
+    if (Test-Path -LiteralPath $EvidenceRoot) { throw "Evidence root already exists: $EvidenceRoot" }
+    New-Item -ItemType Directory -Path $EvidenceRoot | Out-Null
+    $pwshPath = Join-Path $PSHOME "pwsh.exe"
+    $runner = [Diagnostics.ProcessStartInfo]::new()
+    $runner.FileName = $pwshPath
+    $runner.UseShellExecute = $false
+    foreach ($arg in @(
+        "-NoLogo", "-NoProfile", "-File", $PSCommandPath,
+        "-WatchdogPath", $WatchdogPath, "-EvidenceRoot", $EvidenceRoot,
+        "-OuterTimeoutSeconds", "$OuterTimeoutSeconds", "-Inner"
+    )) { [void]$runner.ArgumentList.Add($arg) }
+    $suite = [Diagnostics.Process]::new()
+    $suite.StartInfo = $runner
+    $outerTimedOut = $false
+    $suiteExit = $null
+    try {
+        if (-not $suite.Start()) { throw "Could not start bounded inner synthetic suite" }
+        if (-not $suite.WaitForExit($OuterTimeoutSeconds * 1000)) {
+            $outerTimedOut = $true
+            try { $suite.Kill($true); [void]$suite.WaitForExit(5000) } catch {}
+        }
+        if ($suite.HasExited) { $suiteExit = $suite.ExitCode }
+    } finally {
+        if (-not $suite.HasExited) {
+            try { $suite.Kill($true); [void]$suite.WaitForExit(5000) } catch {}
+        }
+        $suite.Dispose()
+        $syntheticExe = Join-Path $EvidenceRoot "SyntheticCaptureHost.exe"
+        $tracked = [System.Collections.Generic.List[Diagnostics.Process]]::new()
+        foreach ($pidFile in Get-ChildItem -LiteralPath $EvidenceRoot -Filter "child.pid" -File -Recurse -ErrorAction SilentlyContinue) {
+            try {
+                $parts = (Get-Content -LiteralPath $pidFile.FullName -Raw).Trim().Split("|", 2)
+                $childPid = [int]$parts[0]
+                if ($parts.Count -ne 2 -or [IO.Path]::GetFullPath($parts[1]) -ine [IO.Path]::GetFullPath($syntheticExe)) { continue }
+                $child = [Diagnostics.Process]::GetProcessById($childPid)
+                if ([IO.Path]::GetFullPath($child.MainModule.FileName) -ieq [IO.Path]::GetFullPath($syntheticExe)) {
+                    try { $child.Kill($true) } catch {}
+                    $tracked.Add($child)
+                } else { $child.Dispose() }
+            } catch {}
+        }
+        $cleanupClock = [Diagnostics.Stopwatch]::StartNew()
+        foreach ($child in $tracked) {
+            try {
+                $left = [Math]::Max(0, 5000 - [int]$cleanupClock.ElapsedMilliseconds)
+                if ($left -gt 0) { [void]$child.WaitForExit($left) }
+            } catch {} finally { $child.Dispose() }
+        }
+        if ($outerTimedOut) {
+            Set-Content -LiteralPath (Join-Path $EvidenceRoot "outer-timeout.txt") -Value "Suite exceeded $OuterTimeoutSeconds seconds; synthetic process cleanup attempted." -NoNewline
+        }
+    }
+    if ($outerTimedOut) { throw "Synthetic suite exceeded outer deadline of $OuterTimeoutSeconds seconds; evidence retained at $EvidenceRoot" }
+    if ($suiteExit -ne 0) { throw "Inner synthetic suite failed with exit code $suiteExit; evidence retained at $EvidenceRoot" }
+    "OUTER_DEADLINE_SECONDS=$OuterTimeoutSeconds"
+    "EvidenceRoot=$EvidenceRoot"
+    exit 0
+}
+if (-not (Test-Path -LiteralPath $EvidenceRoot -PathType Container)) { throw "Inner suite evidence root missing: $EvidenceRoot" }
 
 function Assert([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw "ASSERTION FAILED: $Message (evidence: $EvidenceRoot)" }
@@ -126,6 +186,21 @@ $results.Add("missing receipt: PASS")
 $case = Invoke-SyntheticCase "malformed-receipt" "malformed"
 Assert ($case.Result -eq "MALFORMED_HOST_RUN_RECEIPT") "Malformed host receipt is distinct"
 $results.Add("malformed receipt: PASS")
+$case = Invoke-SyntheticCase "structurally-invalid-receipt" "structurally-invalid"
+Assert ($case.Result -eq "INVALID_HOST_RUN_RECEIPT" -and -not $case.Receipt.operationalReceiptValid) "JSON alone is not a valid operational receipt"
+$results.Add("structurally invalid receipt: PASS")
+$case = Invoke-SyntheticCase "missing-capture-evidence" "missingcapture"
+Assert ($case.Result -eq "INVALID_HOST_RUN_RECEIPT" -and -not $case.Receipt.operationalReceiptValid) "Missing completed-capture bytes cannot qualify"
+$results.Add("missing capture evidence: PASS")
+$case = Invoke-SyntheticCase "cleanup-failure-receipt" "cleanupfailed"
+Assert ($case.Result -eq "CLEANUP_FAILURE" -and $case.Receipt.operationalReceiptValid) "Explicit host cleanup failure blocks success"
+$results.Add("host cleanup failure: PASS")
+$case = Invoke-SyntheticCase "sentinel-digest-receipt" "sentinelbinding" -StartupGate
+Assert ($case.Result -eq "STARTUP_SIDECAR_BINDING_INVALID" -and -not $case.Receipt.startupSidecarBindingValid) "Sentinel sidecar digest cannot bind to a real output"
+$results.Add("sentinel sidecar digest rejection: PASS")
+$case = Invoke-SyntheticCase "sentinel-digest-receipt-claim" "receiptsentinel"
+Assert ($case.Result -eq "INVALID_HOST_RUN_RECEIPT" -and -not $case.Receipt.operationalReceiptValid) "Sentinel capture claim cannot validate a present output"
+$results.Add("sentinel receipt digest rejection: PASS")
 $case = Invoke-SyntheticCase "nonzero-exit" "nonzero"
 Assert ($case.Exit -eq 17 -and $case.Result -eq "PROCESS_EXITED_NONZERO") "Nonzero child exit remains distinct"
 $results.Add("nonzero exit: PASS")
@@ -165,11 +240,27 @@ Assert ($case.Result -eq "WATCHDOG_TIMEOUT") "Watchdog timeout is distinct"
 Assert ($case.Receipt.cleanupAttempts -ge 1 -and $case.Receipt.cleanupAttempts -le 2) "Cleanup retries bounded to two"
 $childAlive = $true
 if (Test-Path -LiteralPath $case.PidPath) {
-    try { Get-Process -Id ([int](Get-Content $case.PidPath)) -ErrorAction Stop | Out-Null }
+    $childPid = [int]((Get-Content -LiteralPath $case.PidPath -Raw).Trim().Split("|", 2)[0])
+    try { Get-Process -Id $childPid -ErrorAction Stop | Out-Null }
     catch { $childAlive = $false }
 }
 Assert (-not $childAlive) "Synthetic descendant terminated"
 $results.Add("timeout and descendant cleanup: PASS")
+$case = Invoke-SyntheticCase "root-exits-pipe-holder-survives" "pipe-holder"
+Assert ($case.Result -eq "INCOMPLETE_OUTPUT_CLEANUP_UNCERTAIN" -and $case.Receipt.outputIncomplete) "Root exit with inherited pipe held by descendant is bounded and not positive"
+Assert ($case.Receipt.processTreeStatus -eq "ROOT_EXITED_OUTPUT_STREAMS_INCOMPLETE_TREE_UNVERIFIED") "Incomplete streams preserve uncertain tree status"
+if (Test-Path -LiteralPath $case.PidPath) {
+    $childPid = [int]((Get-Content -LiteralPath $case.PidPath -Raw).Trim().Split("|", 2)[0])
+    try {
+        $orphan = [Diagnostics.Process]::GetProcessById($childPid)
+        if ([IO.Path]::GetFullPath($orphan.MainModule.FileName) -ieq [IO.Path]::GetFullPath($hostExe)) {
+            $orphan.Kill($true)
+            [void]$orphan.WaitForExit(5000)
+        }
+        $orphan.Dispose()
+    } catch {}
+}
+$results.Add("root exit with descendant-held redirected pipe: PASS")
 $case = Invoke-SyntheticCase "receipt-publication-collision" "watchdog-collision"
 $competingReceipt = Get-Content -LiteralPath ($case.Output + ".watchdog.json") -Raw
 Assert ($case.Exit -eq 126 -and $competingReceipt -eq "PRESERVE COMPETING RECEIPT") "Receipt write failure is reported without overwriting competing evidence"
