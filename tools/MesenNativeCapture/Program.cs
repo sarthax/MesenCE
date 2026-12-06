@@ -175,6 +175,7 @@ internal static class Program
         PceCpuAbiSelfTest();
         PceWindowSelfTest();
         EventAccountingSelfTest();
+        EventFrameIdentitySelfTest();
         StartupReadbackSelfTest();
         Rejects(() => ValidateBoundary(
             new Boundary(1, 2, 3, 3, 4, 5, true, 6, 7, 8, 9, 10, true),
@@ -286,6 +287,12 @@ internal static class Program
             fixtureSha256 = expectedFixtureHash.ToUpperInvariant(),
             cpu = cpu.ToString(),
             frameLimit = 1,
+            eventFrameIdentityCounter = cpu switch
+            {
+                CpuType.Nes => "nes_ppu_frame_count",
+                CpuType.Pce => "pce_vdc_frame_count",
+                _ => throw new InvalidDataException("Unsupported event frame identity counter domain")
+            },
             producerSha256 = Hash(File.ReadAllBytes(Assembly.GetExecutingAssembly().Location)),
             depsJsonSha256 = HashOptional(Path.ChangeExtension(Assembly.GetExecutingAssembly().Location, ".deps.json")),
             runtimeConfigSha256 = HashOptional(Path.ChangeExtension(Assembly.GetExecutingAssembly().Location, ".runtimeconfig.json")),
@@ -313,6 +320,7 @@ internal static class Program
             Native.InitializeEmu(home, IntPtr.Zero, IntPtr.Zero, false, true, true, true);
             _emulatorInitialized = true;
             Native.InitDll();
+            VerifyEventRecordAbi(partial);
             NotificationInbox inbox = new();
             _inbox = inbox;
             _notificationCallback = inbox.Callback;
@@ -454,17 +462,24 @@ internal static class Program
                     Array.Fill(fill, SentinelPattern);
                     Marshal.Copy(fill, 0, eventMemory, fill.Length);
                     recheck = Native.GetDebugEventCount(cpu);
-                    Native.GetDebugEvents(cpu, eventMemory, ref copied);
+                    RequireEventCopyStatus(Native.GetDebugEventsV2(
+                        cpu, eventMemory, ref copied, AbiLayout.EventRecordAbiVersion,
+                        checked((uint)recordSize)));
                     partial.copiedEventCount = copied;
                 }
                 else
                 {
-                    if (eventCapacity > 0) Native.GetDebugEvents(cpu, eventMemory, ref copied);
+                    if (eventCapacity > 0)
+                        RequireEventCopyStatus(Native.GetDebugEventsV2(
+                            cpu, eventMemory, ref copied, AbiLayout.EventRecordAbiVersion,
+                            checked((uint)recordSize)));
                     ValidateAndRecordEventCopy(partial, reported, copied, eventCapacity);
                 }
                 uint rowsToRead = Math.Min(copied, eventCapacity);
                 for (uint i = 0; i < rowsToRead; i++)
-                    partial.rows.Add(SerializeEvent(Marshal.PtrToStructure<DebugEventInfo>(eventMemory + checked((int)i * recordSize))));
+                    partial.rows.Add(SerializeEvent(
+                        Marshal.PtrToStructure<DebugEventInfo>(eventMemory + checked((int)i * recordSize)),
+                        cpu));
                 if (eventAccounting)
                 {
                     int tailStart = checked((int)Math.Min(copied, allocationRecords) * recordSize);
@@ -613,30 +628,145 @@ internal static class Program
         }
     }
 
-    private static RawEvent SerializeEvent(DebugEventInfo e) => new()
+    private static RawEvent SerializeEvent(DebugEventInfo e, CpuType cpu)
     {
-        type = (int)e.Type,
-        pc = e.ProgramCounter,
-        scanline = e.Scanline,
-        horizontal = e.Cycle,
-        flags = (uint)e.Flags,
-        previousFrame = e.Flags.HasFlag(EventFlags.PreviousFrame),
-        operationValid = ((uint)e.Flags & ReadWriteValidFlag) != 0,
-        operationAddress = e.Operation.Address,
-        operationValue = e.Operation.Value,
-        operationType = (int)e.Operation.Type,
-        operationMemoryType = (int)e.Operation.MemType,
-        targetValid = ((uint)e.Flags & TargetValidFlag) != 0,
-        targetAddress = e.TargetMemory.Address,
-        targetValue = e.TargetMemory.Value,
-        targetType = (int)e.TargetMemory.Type,
-        targetMemoryType = (int)e.TargetMemory.MemType,
-        registerId = e.RegisterId,
-        breakpointId = e.BreakpointId,
-        dmaChannel = e.DmaChannel,
-        dmaChannelConfig = DmaChannelJson.From(e.DmaChannelInfo),
-        color = e.Color
-    };
+        uint? frameIdentity;
+        string? frameCounter;
+        string? frameSampling;
+        switch (e.FrameIdentityStatus)
+        {
+            case EventFrameIdentityStatus.Unavailable:
+                if (e.EventFrameIdentity != 0)
+                    throw new InvalidDataException("Unavailable event frame identity carried a nonzero value");
+                frameIdentity = null;
+                frameCounter = null;
+                frameSampling = null;
+                break;
+            case EventFrameIdentityStatus.Measured:
+                frameIdentity = e.EventFrameIdentity;
+                frameCounter = cpu switch
+                {
+                    CpuType.Nes => "nes_ppu_frame_count",
+                    CpuType.Pce => "pce_vdc_frame_count",
+                    _ => throw new InvalidDataException("Measured event frame identity has unsupported CPU domain")
+                };
+                frameSampling = "event_creation";
+                break;
+            default:
+                throw new InvalidDataException("Unsupported event frame identity status");
+        }
+
+        return new RawEvent
+        {
+            type = (int)e.Type,
+            pc = e.ProgramCounter,
+            scanline = e.Scanline,
+            horizontal = e.Cycle,
+            flags = (uint)e.Flags,
+            previousFrame = e.Flags.HasFlag(EventFlags.PreviousFrame),
+            operationValid = ((uint)e.Flags & ReadWriteValidFlag) != 0,
+            operationAddress = e.Operation.Address,
+            operationValue = e.Operation.Value,
+            operationType = (int)e.Operation.Type,
+            operationMemoryType = (int)e.Operation.MemType,
+            targetValid = ((uint)e.Flags & TargetValidFlag) != 0,
+            targetAddress = e.TargetMemory.Address,
+            targetValue = e.TargetMemory.Value,
+            targetType = (int)e.TargetMemory.Type,
+            targetMemoryType = (int)e.TargetMemory.MemType,
+            registerId = e.RegisterId,
+            breakpointId = e.BreakpointId,
+            dmaChannel = e.DmaChannel,
+            dmaChannelConfig = DmaChannelJson.From(e.DmaChannelInfo),
+            color = e.Color,
+            frameIdentity = frameIdentity,
+            frameIdentityStatus = (byte)e.FrameIdentityStatus,
+            frameIdentityCounter = frameCounter,
+            frameIdentitySampling = frameSampling
+        };
+    }
+
+    private static void VerifyEventRecordAbi(CaptureDocument document)
+    {
+        int status;
+        uint version;
+        uint recordSize;
+        try
+        {
+            status = Native.GetDebugEventRecordAbi(out version, out recordSize);
+        }
+        catch (EntryPointNotFoundException ex)
+        {
+            throw new InvalidDataException(
+                "MesenCore does not expose the required event-record ABI capability; refusing before ROM load",
+                ex);
+        }
+
+        ValidateEventRecordAbi(status, version, recordSize,
+            Marshal.SizeOf<DebugEventInfo>());
+
+        document.eventRecordAbiStatus = "VERIFIED";
+        document.eventRecordAbiVersion = version;
+        document.eventRecordSize = recordSize;
+    }
+
+    private static void ValidateEventRecordAbi(
+        int status, uint version, uint recordSize, int managedSize)
+    {
+        if (status != 0 || version != AbiLayout.EventRecordAbiVersion ||
+            recordSize != AbiLayout.EventRecordSize ||
+            recordSize != checked((uint)managedSize))
+        {
+            throw new InvalidDataException(
+                $"Event-record ABI mismatch: status={status}, version={version}, " +
+                $"nativeSize={recordSize}, managedSize={managedSize}");
+        }
+    }
+
+    private static void RequireEventCopyStatus(int status)
+    {
+        if (status != 0)
+            throw new InvalidDataException($"Versioned event retrieval refused with status {status}");
+    }
+
+    private static void EventFrameIdentitySelfTest()
+    {
+        ValidateEventRecordAbi(0, 2, 88, 88);
+        Rejects(() => ValidateEventRecordAbi(1, 2, 88, 88),
+            "failed event ABI capability status");
+        Rejects(() => ValidateEventRecordAbi(0, 1, 88, 88),
+            "stale event ABI version");
+        Rejects(() => ValidateEventRecordAbi(0, 2, 80, 88),
+            "stale event ABI record size");
+        Rejects(() => ValidateEventRecordAbi(0, 2, 88, 80),
+            "managed event ABI layout mismatch");
+
+        RawEvent zero = SerializeEvent(new DebugEventInfo
+        {
+            FrameIdentityStatus = EventFrameIdentityStatus.Measured,
+            EventFrameIdentity = 0
+        }, CpuType.Nes);
+        if (zero.frameIdentity != 0 ||
+            zero.frameIdentityCounter != "nes_ppu_frame_count" ||
+            zero.frameIdentitySampling != "event_creation")
+            throw new InvalidOperationException("Measured zero event frame identity was not preserved");
+
+        RawEvent unavailable = SerializeEvent(new DebugEventInfo(), CpuType.Pce);
+        if (unavailable.frameIdentity is not null ||
+            unavailable.frameIdentityCounter is not null ||
+            unavailable.frameIdentitySampling is not null)
+            throw new InvalidOperationException("Unavailable event frame identity was promoted");
+
+        Rejects(() => SerializeEvent(new DebugEventInfo
+        {
+            FrameIdentityStatus = (EventFrameIdentityStatus)7
+        }, CpuType.Pce), "unsupported event frame identity status");
+        Rejects(() => SerializeEvent(new DebugEventInfo
+        {
+            FrameIdentityStatus = EventFrameIdentityStatus.Unavailable,
+            EventFrameIdentity = 1
+        }, CpuType.Pce), "contradictory unavailable event frame identity");
+    }
 
     private static RawProfile SerializeProfile(ProfiledFunction p) => new()
     {
@@ -1171,7 +1301,8 @@ internal static class Program
             "IsExecutionStopped", "ResumeExecution", "Step", "Pause", "Stop", "Release",
             "GetTimingInfo", "GetCpuState", "GetPpuState", "RegisterNotificationCallback",
             "UnregisterNotificationCallback", "TakeEventSnapshot", "GetDebugEventCount",
-            "GetDebugEvents", "SetEventViewerConfig", "GetProfilerData", "ResetProfiler"
+            "GetDebugEvents", "GetDebugEventsV2", "GetDebugEventRecordAbi",
+            "SetEventViewerConfig", "GetProfilerData", "ResetProfiler"
         ];
         if (includeStartupReadback) required = [.. required, "GetProgramCounter", "GetMemorySize", "GetMemoryValue", "GetAbsoluteAddress"];
         string? missing = required.FirstOrDefault(name => !exists(name));
@@ -1350,6 +1481,15 @@ internal static class Program
         public string stagedFixturePath { get; set; } = "";
         public string startupCoverage { get; set; } = "";
         public string eventFilter { get; set; } = "";
+        public string eventFrameIdentityContract { get; set; } = "event-frame-identity/1";
+        public string eventFrameIdentityCounter { get; set; } = "";
+        public string eventRecordAbiStatus { get; set; } = "NOT_CHECKED";
+        public uint expectedEventRecordAbiVersion { get; set; } = AbiLayout.EventRecordAbiVersion;
+        public uint expectedEventRecordSize { get; set; } = AbiLayout.EventRecordSize;
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public uint? eventRecordAbiVersion { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public uint? eventRecordSize { get; set; }
         public bool stagedInputsStable { get; set; }
         public bool stepRequested { get; set; }
         public bool stepCompleted { get; set; }
@@ -1542,6 +1682,10 @@ internal static class Program
         public sbyte dmaChannel { get; set; }
         public DmaChannelJson dmaChannelConfig { get; set; } = new();
         public uint color { get; set; }
+        public uint? frameIdentity { get; set; }
+        public byte frameIdentityStatus { get; set; }
+        public string? frameIdentityCounter { get; set; }
+        public string? frameIdentitySampling { get; set; }
     }
 
     private sealed class DmaChannelJson

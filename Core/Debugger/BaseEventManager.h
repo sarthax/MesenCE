@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include "pch.h"
 #include "Debugger/DebugTypes.h"
 #include "Shared/SettingTypes.h"
@@ -29,7 +30,62 @@ struct DebugEventInfo
 	int32_t RegisterId = -1;
 	MemoryOperationInfo TargetMemory;
 	uint32_t Color = 0;
+	uint32_t EventFrameIdentity = 0;
+	enum class EventFrameIdentityStatus : uint8_t { Unavailable = 0, Measured = 1 };
+	EventFrameIdentityStatus FrameIdentityStatus = EventFrameIdentityStatus::Unavailable;
 };
+
+// Stable v1 interop projection. Keep its layout unchanged while DebugEventInfo
+// grows for versioned event retrieval.
+struct LegacyDebugEventInfo
+{
+	MemoryOperationInfo Operation;
+	DebugEventType Type;
+	uint32_t ProgramCounter;
+	int16_t Scanline;
+	uint16_t Cycle;
+	int16_t BreakpointId = -1;
+	int8_t DmaChannel = -1;
+	DmaChannelConfig DmaChannelInfo;
+	uint32_t Flags;
+	int32_t RegisterId = -1;
+	MemoryOperationInfo TargetMemory;
+	uint32_t Color = 0;
+};
+
+static_assert(sizeof(LegacyDebugEventInfo) == 80);
+static_assert(offsetof(LegacyDebugEventInfo, Type) == 16);
+static_assert(offsetof(LegacyDebugEventInfo, ProgramCounter) == 20);
+static_assert(offsetof(LegacyDebugEventInfo, Scanline) == 24);
+static_assert(offsetof(LegacyDebugEventInfo, Cycle) == 26);
+static_assert(offsetof(LegacyDebugEventInfo, BreakpointId) == 28);
+static_assert(offsetof(LegacyDebugEventInfo, DmaChannel) == 30);
+static_assert(offsetof(LegacyDebugEventInfo, DmaChannelInfo) == 32);
+static_assert(offsetof(LegacyDebugEventInfo, Flags) == 52);
+static_assert(offsetof(LegacyDebugEventInfo, RegisterId) == 56);
+static_assert(offsetof(LegacyDebugEventInfo, TargetMemory) == 60);
+static_assert(offsetof(LegacyDebugEventInfo, Color) == 76);
+static_assert(offsetof(DebugEventInfo, EventFrameIdentity) == 80);
+static_assert(offsetof(DebugEventInfo, FrameIdentityStatus) == 84);
+static_assert(sizeof(DebugEventInfo) == 88);
+
+inline LegacyDebugEventInfo ToLegacyDebugEventInfo(const DebugEventInfo& evt)
+{
+	LegacyDebugEventInfo legacy = {};
+	legacy.Operation = evt.Operation;
+	legacy.Type = evt.Type;
+	legacy.ProgramCounter = evt.ProgramCounter;
+	legacy.Scanline = evt.Scanline;
+	legacy.Cycle = evt.Cycle;
+	legacy.BreakpointId = evt.BreakpointId;
+	legacy.DmaChannel = evt.DmaChannel;
+	legacy.DmaChannelInfo = evt.DmaChannelInfo;
+	legacy.Flags = evt.Flags;
+	legacy.RegisterId = evt.RegisterId;
+	legacy.TargetMemory = evt.TargetMemory;
+	legacy.Color = evt.Color;
+	return legacy;
+}
 
 struct EventViewerCategoryCfg
 {
@@ -78,6 +134,7 @@ public:
 	virtual void AddEvent(DebugEventType type) = 0;
 
 	void GetEvents(DebugEventInfo* eventArray, uint32_t& maxEventCount);
+	void GetLegacyEvents(LegacyDebugEventInfo* eventArray, uint32_t& maxEventCount);
 	uint32_t GetEventCount();
 	virtual void ClearFrameEvents();
 

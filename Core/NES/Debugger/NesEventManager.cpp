@@ -39,6 +39,8 @@ void NesEventManager::AddEvent(DebugEventType type, MemoryOperationInfo& operati
 	evt.Operation = operation;
 	evt.Scanline = (int16_t)ppu->GetCurrentScanline();
 	evt.Cycle = (uint16_t)ppu->GetCurrentCycle();
+	evt.EventFrameIdentity = ppu->GetFrameCount();
+	evt.FrameIdentityStatus = DebugEventInfo::EventFrameIdentityStatus::Measured;
 	evt.BreakpointId = breakpointId;
 	evt.ProgramCounter = _debugger->GetProgramCounter(CpuType::Nes, true);
 	evt.DmaChannel = -1;
@@ -96,6 +98,8 @@ void NesEventManager::AddEvent(DebugEventType type)
 	evt.Operation = op;
 	evt.Scanline = (int16_t)ppu->GetCurrentScanline();
 	evt.Cycle = (uint16_t)ppu->GetCurrentCycle();
+	evt.EventFrameIdentity = ppu->GetFrameCount();
+	evt.FrameIdentityStatus = DebugEventInfo::EventFrameIdentityStatus::Measured;
 	evt.BreakpointId = -1;
 	evt.ProgramCounter = _cpu->GetState().PC;
 	evt.DmaChannel = -1;

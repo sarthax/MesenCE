@@ -424,9 +424,47 @@ extern "C"
 		WithToolVoid(GetEventManager(cpuType), SetConfiguration(config));
 	}
 
-	DllExport void __stdcall GetDebugEvents(CpuType cpuType, DebugEventInfo* infoArray, uint32_t& maxEventCount)
+	DllExport void __stdcall GetDebugEvents(CpuType cpuType, LegacyDebugEventInfo* infoArray, uint32_t& maxEventCount)
 	{
-		WithToolVoid(GetEventManager(cpuType), GetEvents(infoArray, maxEventCount));
+		WithToolVoid(GetEventManager(cpuType), GetLegacyEvents(infoArray, maxEventCount));
+	}
+
+	DllExport int32_t __stdcall GetDebugEventRecordAbi(uint32_t* version, uint32_t* recordSize)
+	{
+		if(version == nullptr || recordSize == nullptr) {
+			return 1;
+		}
+		*version = 2;
+		*recordSize = sizeof(DebugEventInfo);
+		return 0;
+	}
+
+	DllExport int32_t __stdcall GetDebugEventsV2(
+		CpuType cpuType, DebugEventInfo* infoArray, uint32_t& maxEventCount,
+		uint32_t expectedVersion, uint32_t expectedRecordSize)
+	{
+		if(expectedVersion != 2) {
+			return 1;
+		}
+		if(expectedRecordSize != sizeof(DebugEventInfo)) {
+			return 2;
+		}
+		if(maxEventCount > 0 && infoArray == nullptr) {
+			return 3;
+		}
+		if(maxEventCount == 0) {
+			return 0;
+		}
+		DebuggerRequest dbgRequest = _emu->GetDebugger(true);
+		Debugger* dbg = dbgRequest.GetDebugger();
+		if(!dbg) {
+			return 5;
+		}
+		if(!dbg->GetEventManager(cpuType)) {
+			return 4;
+		}
+		dbg->GetEventManager(cpuType)->GetEvents(infoArray, maxEventCount);
+		return 0;
 	}
 
 	DllExport uint32_t __stdcall GetDebugEventCount(CpuType cpuType)
@@ -444,9 +482,10 @@ extern "C"
 		WithToolVoid(GetEventManager(cpuType), GetDisplayBuffer(buffer, bufferSize));
 	}
 
-	DllExport DebugEventInfo __stdcall GetEventViewerEvent(CpuType cpuType, uint16_t scanline, uint16_t cycle)
+	DllExport LegacyDebugEventInfo __stdcall GetEventViewerEvent(CpuType cpuType, uint16_t scanline, uint16_t cycle)
 	{
-		return WithTool(DebugEventInfo, GetEventManager(cpuType), GetEvent(scanline, cycle));
+		DebugEventInfo evt = WithTool(DebugEventInfo, GetEventManager(cpuType), GetEvent(scanline, cycle));
+		return ToLegacyDebugEventInfo(evt);
 	}
 
 	DllExport uint32_t __stdcall TakeEventSnapshot(CpuType cpuType, bool forAutoRefresh)

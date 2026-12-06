@@ -12,6 +12,7 @@ internal enum DebugEventType : int { Register, Nmi, Irq, Breakpoint, BgColorChan
 internal enum StackFrameFlags : int { None = 0 }
 internal enum PceEventViewerSgxFilter : int { Both, Vdc1, Vdc2 }
 internal enum BreakSource : int { Unspecified = -1, Breakpoint, Pause, CpuStep, PpuStep }
+internal enum EventFrameIdentityStatus : byte { Unavailable = 0, Measured = 1 }
 [Flags] internal enum EventFlags : int
 {
     PreviousFrame = 1, RegFirstWrite = 2, RegSecondWrite = 4,
@@ -53,6 +54,8 @@ internal struct DebugEventInfo
     public int RegisterId;
     public MemoryOperationInfo TargetMemory;
     public uint Color;
+    public uint EventFrameIdentity;
+    public EventFrameIdentityStatus FrameIdentityStatus;
 }
 
 [StructLayout(LayoutKind.Sequential, Pack = 8)]
@@ -123,13 +126,16 @@ internal static class AbiLayout
 {
     internal const int ProfilerCapacity = 100_000;
     internal const int MaxEventCapacity = 200_000;
+    internal const uint EventRecordAbiVersion = 2;
+    internal const uint EventRecordSize = 88;
 
     internal static void Verify()
     {
         CheckSize<AddressInfo>(8);
         CheckSize<MemoryOperationInfo>(16);
         CheckSize<DmaChannelConfig>(20);
-        CheckSize<DebugEventInfo>(80);
+        CheckSize<DebugEventInfo>(88);
+        CheckSize<LegacyDebugEventInfo>(80);
         CheckSize<ProfiledFunction>(56);
         CheckSize<EventViewerCategoryCfg>(8);
         CheckSize<NesEventViewerConfig>(180);
@@ -144,6 +150,19 @@ internal static class AbiLayout
         CheckOffset<DebugEventInfo>(nameof(DebugEventInfo.Flags), 52);
         CheckOffset<DebugEventInfo>(nameof(DebugEventInfo.TargetMemory), 60);
         CheckOffset<DebugEventInfo>(nameof(DebugEventInfo.Color), 76);
+        CheckOffset<DebugEventInfo>(nameof(DebugEventInfo.EventFrameIdentity), 80);
+        CheckOffset<DebugEventInfo>(nameof(DebugEventInfo.FrameIdentityStatus), 84);
+        CheckOffset<LegacyDebugEventInfo>(nameof(LegacyDebugEventInfo.Color), 76);
+        CheckOffset<LegacyDebugEventInfo>(nameof(LegacyDebugEventInfo.Type), 16);
+        CheckOffset<LegacyDebugEventInfo>(nameof(LegacyDebugEventInfo.ProgramCounter), 20);
+        CheckOffset<LegacyDebugEventInfo>(nameof(LegacyDebugEventInfo.Scanline), 24);
+        CheckOffset<LegacyDebugEventInfo>(nameof(LegacyDebugEventInfo.Cycle), 26);
+        CheckOffset<LegacyDebugEventInfo>(nameof(LegacyDebugEventInfo.BreakpointId), 28);
+        CheckOffset<LegacyDebugEventInfo>(nameof(LegacyDebugEventInfo.DmaChannel), 30);
+        CheckOffset<LegacyDebugEventInfo>(nameof(LegacyDebugEventInfo.DmaChannelInfo), 32);
+        CheckOffset<LegacyDebugEventInfo>(nameof(LegacyDebugEventInfo.Flags), 52);
+        CheckOffset<LegacyDebugEventInfo>(nameof(LegacyDebugEventInfo.RegisterId), 56);
+        CheckOffset<LegacyDebugEventInfo>(nameof(LegacyDebugEventInfo.TargetMemory), 60);
         CheckOffset<ProfiledFunction>(nameof(ProfiledFunction.Address), 40);
         CheckOffset<NesEventViewerConfig>(nameof(NesEventViewerConfig.ShowPreviousFrameEvents), 176);
         CheckOffset<PceEventViewerConfig>(nameof(PceEventViewerConfig.SuperGrafxFilter), 240);
@@ -168,6 +187,23 @@ internal static class AbiLayout
         int actual = Marshal.OffsetOf<T>(field).ToInt32();
         if (actual != expected) throw new InvalidOperationException($"{typeof(T).Name}.{field} offset {actual}, expected {expected}");
     }
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 8)]
+internal struct LegacyDebugEventInfo
+{
+    public MemoryOperationInfo Operation;
+    public DebugEventType Type;
+    public uint ProgramCounter;
+    public short Scanline;
+    public ushort Cycle;
+    public short BreakpointId;
+    public sbyte DmaChannel;
+    public DmaChannelConfig DmaChannelInfo;
+    public EventFlags Flags;
+    public int RegisterId;
+    public MemoryOperationInfo TargetMemory;
+    public uint Color;
 }
 
 internal static class Native
@@ -209,6 +245,9 @@ internal static class Native
     [DllImport(Dll, CallingConvention = CallingConvention.StdCall)] internal static extern uint TakeEventSnapshot(CpuType cpuType, [MarshalAs(UnmanagedType.I1)] bool forAutoRefresh);
     [DllImport(Dll, CallingConvention = CallingConvention.StdCall)] internal static extern uint GetDebugEventCount(CpuType cpuType);
     [DllImport(Dll, CallingConvention = CallingConvention.StdCall)] internal static extern void GetDebugEvents(CpuType cpuType, IntPtr records, ref uint count);
+    [DllImport(Dll, CallingConvention = CallingConvention.StdCall)] internal static extern int GetDebugEventRecordAbi(out uint version, out uint recordSize);
+    [DllImport(Dll, CallingConvention = CallingConvention.StdCall)] internal static extern int GetDebugEventsV2(
+        CpuType cpuType, IntPtr records, ref uint count, uint expectedVersion, uint expectedRecordSize);
     [DllImport(Dll, CallingConvention = CallingConvention.StdCall)] internal static extern void ResetProfiler(CpuType cpuType);
     [DllImport(Dll, CallingConvention = CallingConvention.StdCall)] internal static extern void GetProfilerData(CpuType cpuType, IntPtr records, ref uint count);
 }
