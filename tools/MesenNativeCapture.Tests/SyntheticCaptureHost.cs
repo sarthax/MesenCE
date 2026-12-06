@@ -17,14 +17,22 @@ internal static class SyntheticCaptureHost
             return BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant();
     }
 
+    private static string HashFileOrUnavailable(string path)
+    {
+        return File.Exists(path) ? Hash(File.ReadAllBytes(path)) : "UNAVAILABLE";
+    }
+
     private static void WriteRunReceipt(string output, string status, int returnCode, string cleanupOutcome, bool injectSentinel = false)
     {
         string captureHash = File.Exists(output) ? Hash(File.ReadAllBytes(output)) : "NOT_PUBLISHED";
         string partialPath = output + ".partial.json";
         string partialHash = File.Exists(partialPath) ? Hash(File.ReadAllBytes(partialPath)) : "NOT_PUBLISHED";
         if (injectSentinel) captureHash = "NOT_PUBLISHED";
-        string exe = Process.GetCurrentProcess().MainModule.FileName;
-        string assemblyHash = Hash(File.ReadAllBytes(exe));
+        string appHost = Process.GetCurrentProcess().MainModule.FileName;
+        string assembly = Path.ChangeExtension(appHost, ".dll");
+        string deps = Path.ChangeExtension(assembly, ".deps.json");
+        string runtimeConfig = Path.ChangeExtension(assembly, ".runtimeconfig.json");
+        string assemblyHash = HashFileOrUnavailable(assembly);
         string errors = cleanupOutcome == "FAILED" ? "[\"synthetic cleanup failure\"]" : "[]";
         string receipt = "{\"capturePath\":" + Quote(Path.GetFullPath(output)) +
             ",\"captureSha256\":" + Quote(captureHash) +
@@ -37,9 +45,9 @@ internal static class SyntheticCaptureHost
             ",\"operatingSystem\":" + Quote(Environment.OSVersion.ToString()) +
             ",\"runtime\":\".NETFramework,Version=v4.0\"" +
             ",\"hostAssemblySha256\":" + Quote(assemblyHash) +
-            ",\"depsJsonSha256\":" + Quote(new string('a', 64)) +
-            ",\"runtimeConfigSha256\":" + Quote(new string('b', 64)) +
-            ",\"appHostSha256\":" + Quote(assemblyHash) +
+            ",\"depsJsonSha256\":" + Quote(HashFileOrUnavailable(deps)) +
+            ",\"runtimeConfigSha256\":" + Quote(HashFileOrUnavailable(runtimeConfig)) +
+            ",\"appHostSha256\":" + Quote(HashFileOrUnavailable(appHost)) +
             ",\"nativeDependencies\":{\"SYNTHETIC.dll\":{\"loadedPath\":\"C:\\\\synthetic\\\\SYNTHETIC.dll\",\"sha256\":\"" +
             new string('c', 64) + "\"}}}";
         File.WriteAllText(output + ".host-run.json", receipt);
@@ -81,7 +89,7 @@ internal static class SyntheticCaptureHost
                 CreateNoWindow = true
             });
             File.WriteAllText(Environment.GetEnvironmentVariable("SYNTH_CHILD_PID"),
-                child.Id + "|" + child.MainModule.FileName);
+                child.Id + "|" + child.MainModule.FileName + "|" + child.StartTime.ToUniversalTime().Ticks);
             System.Threading.Thread.Sleep(30000);
             return 0;
         }
@@ -93,7 +101,7 @@ internal static class SyntheticCaptureHost
                 CreateNoWindow = true
             });
             File.WriteAllText(Environment.GetEnvironmentVariable("SYNTH_CHILD_PID"),
-                child.Id + "|" + child.MainModule.FileName);
+                child.Id + "|" + child.MainModule.FileName + "|" + child.StartTime.ToUniversalTime().Ticks);
         }
         if (mode == "mutate") File.WriteAllText(args[4], "modified synthetic input");
         if (mode == "watchdog-collision") File.WriteAllText(output + ".watchdog.json", "PRESERVE COMPETING RECEIPT");
