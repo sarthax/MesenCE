@@ -190,6 +190,12 @@ internal static class Program
         Rejects(() => AbiLayout.CheckSize<ProfiledFunction>(55), "managed/native layout mismatch");
         VerifyDmaJsonRoundTrip();
         VerifyPartialOutputMetadata();
+        Rejects(() => EnsureExports(
+            name => name != "GetDebugEventRecordAbi"),
+            "legacy core missing event-record ABI capability");
+        Rejects(() => EnsureExports(
+            name => name != "GetDebugEventsV2"),
+            "legacy core missing versioned event retrieval");
         string temp = Path.Combine(Path.GetTempPath(), "mesence-selftest-" + Guid.NewGuid().ToString("N"), "out.json");
         WriteAtomic(temp, "{}"u8.ToArray());
         if (File.ReadAllText(temp) != "{}") throw new InvalidOperationException("Atomic output publication content mismatch");
@@ -217,6 +223,23 @@ internal static class Program
         _core = NativeLibrary.Load(path);
         _nativeDependencyIdentities = GetLoadedNativeDependencyIdentities();
         EnsureExports(name => NativeLibrary.TryGetExport(_core, name, out _));
+        int abiStatus = Native.GetDebugEventRecordAbi(
+            out uint abiVersion, out uint nativeRecordSize);
+        ValidateEventRecordAbi(
+            abiStatus, abiVersion, nativeRecordSize,
+            Marshal.SizeOf<DebugEventInfo>());
+
+        // These rejected requests must return before touching the emulator or
+        // decoding an event buffer. No ROM or debugger is initialized here.
+        uint rejectedCount = 1;
+        int versionRefusal = Native.GetDebugEventsV2(
+            CpuType.Nes, IntPtr.Zero, ref rejectedCount, 1, 80);
+        int sizeRefusal = Native.GetDebugEventsV2(
+            CpuType.Nes, IntPtr.Zero, ref rejectedCount,
+            AbiLayout.EventRecordAbiVersion, 80);
+        if (versionRefusal != 1 || sizeRefusal != 2 || rejectedCount != 1)
+            throw new InvalidDataException(
+                "Native versioned event retrieval did not fail closed before buffer access");
         Console.WriteLine(JsonSerializer.Serialize(new
         {
             result = "CORE_IDENTITY_EXPORT_ABI_CHECK_PASS",
@@ -228,6 +251,11 @@ internal static class Program
             abi = new
             {
                 debugEventInfo = Marshal.SizeOf<DebugEventInfo>(),
+                legacyDebugEventInfo = Marshal.SizeOf<LegacyDebugEventInfo>(),
+                nativeEventRecordVersion = abiVersion,
+                nativeEventRecordSize = nativeRecordSize,
+                incompatibleVersionRefusal = versionRefusal,
+                incompatibleRecordSizeRefusal = sizeRefusal,
                 profiledFunction = Marshal.SizeOf<ProfiledFunction>(),
                 nesEventViewerConfig = Marshal.SizeOf<NesEventViewerConfig>(),
                 pceEventViewerConfig = Marshal.SizeOf<PceEventViewerConfig>(),
@@ -750,12 +778,32 @@ internal static class Program
             zero.frameIdentityCounter != "nes_ppu_frame_count" ||
             zero.frameIdentitySampling != "event_creation")
             throw new InvalidOperationException("Measured zero event frame identity was not preserved");
+        using (JsonDocument measuredJson = JsonDocument.Parse(JsonBytes(zero)))
+        {
+            JsonElement measured = measuredJson.RootElement;
+            if (measured.GetProperty("frameIdentity").GetUInt32() != 0 ||
+                measured.GetProperty("frameIdentityStatus").GetByte() != 1 ||
+                measured.GetProperty("frameIdentityCounter").GetString() != "nes_ppu_frame_count" ||
+                measured.GetProperty("frameIdentitySampling").GetString() != "event_creation")
+                throw new InvalidOperationException(
+                    "Measured event frame identity JSON lost its value or domain");
+        }
 
         RawEvent unavailable = SerializeEvent(new DebugEventInfo(), CpuType.Pce);
         if (unavailable.frameIdentity is not null ||
             unavailable.frameIdentityCounter is not null ||
             unavailable.frameIdentitySampling is not null)
             throw new InvalidOperationException("Unavailable event frame identity was promoted");
+        using (JsonDocument unavailableJson = JsonDocument.Parse(JsonBytes(unavailable)))
+        {
+            JsonElement unavailableRow = unavailableJson.RootElement;
+            if (unavailableRow.GetProperty("frameIdentity").ValueKind != JsonValueKind.Null ||
+                unavailableRow.GetProperty("frameIdentityStatus").GetByte() != 0 ||
+                unavailableRow.GetProperty("frameIdentityCounter").ValueKind != JsonValueKind.Null ||
+                unavailableRow.GetProperty("frameIdentitySampling").ValueKind != JsonValueKind.Null)
+                throw new InvalidOperationException(
+                    "Unavailable event frame identity JSON was not explicit");
+        }
 
         Rejects(() => SerializeEvent(new DebugEventInfo
         {
