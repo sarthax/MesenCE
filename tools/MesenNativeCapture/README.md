@@ -11,7 +11,7 @@ single-string argument command or child-only termination. PowerShell 7 must be
 present on the selected operational machine before invoking the wrapper. No
 PowerShell installation or runtime upgrade is performed by this script.
 The watchdog synthetic subprocess suite has been qualified with portable
-PowerShell 7.4.22 (23 synthetic controls, including the corrective regressions).
+PowerShell 7.4.22 (42 synthetic controls, including the corrective and capture-start positioning regressions).
 PowerShell 7.6.0 portable failed during startup on the
 currently selected Windows build with a CET compatibility fatal error; do not
 select that runtime on this machine. Windows PowerShell 5.1 remains unsupported.
@@ -43,8 +43,41 @@ The Packet C wrapper parameter contract is:
 For PCE, use `-Cpu PCE`, the approved PCE fixture/output, and the fixed
 `-StopScanline 260`. The wrapper maps these to the host vector in this order:
 `--capture <core> <core-sha256> <cpu> <fixture> <fixture-sha256> <capture>`,
-then `--stop-scanline <target>`, `--event-accounting`, and (when requested)
+then `--stop-scanline <target>`, (when `-StartScanline` is given)
+`--start-scanline <start>`, `--event-accounting`, and (when requested)
 one `--startup-gate`. Do not invoke the wrapper under Windows PowerShell 5.1.
+
+### Capture-start positioning (`--start-scanline` / `-StartScanline`)
+
+Without `--start-scanline` the capture is unchanged: the observation window
+starts at the startup Pause boundary (NES 240:12, PCE 256:18 as observed).
+With `--start-scanline S --stop-scanline T` the producer runs, in order:
+
+1. startup Pause and boundary (`startupBoundary`; `startStopReason` stays
+   `Pause`), optional startup readback and strict gate;
+2. positioning plan gate (refuses: unknown/unstable startup; `S` outside
+   `0..last` (NES 260, PCE 261); `S` equal to the frame-counter transition line
+   (NES 240, PCE 256); `T <= S`; `T > last`; `S < transition <= T`);
+3. one `SpecificScanline(S)` positioning step, which may cross the raster
+   wrap; stop reason must be `PpuStep` within 30 s;
+4. positioning end gate (scanline `S`, clock at line start (NES cycle <= 2,
+   PCE HClock <= 12), CPU progress, frame-identity delta 0 or 1, one-frame
+   master/CPU bound);
+5. the top-level `start` becomes the positioned boundary, then the profiler
+   is reset and the unchanged observation window `S -> T` runs.
+
+The `positioning` object records the request, startup boundary, step,
+observed boundary, `frameIdentityDelta`, `crossedRasterWrap`, and outcome
+(`POSITIONED`, `POSITIONING_REFUSED`, `POSITIONING_FAILURE`). Any positioning
+failure ends with capture status `POSITIONING_FAILURE` (exit 3; watchdog
+result `POSITIONING_REFUSAL`) and no observation step. The debugger event
+list is never cleared: rows created during positioning since the last
+StartFrame clear stay retained and are not observation-interval members.
+Event-list clear points differ from the frame counter: NES clears at
+StartFrame on pre-render line -1 and increments `_frameCount` at 240 cycle 0;
+PCE clears at StartFrame on the wrap to line 0 and increments VDC
+`FrameCount` on entering line 256. Both new fields are omitted when
+positioning is not requested.
 
 Run the offline synthetic watchdog controls with:
 

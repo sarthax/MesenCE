@@ -12,6 +12,7 @@ param(
     [Parameter(Mandatory = $true)][string]$OutputJson,
     [ValidateRange(1, 600)][int]$TimeoutSeconds = 120,
     [ValidateRange(-1, 311)][int]$StopScanline = -1,
+    [ValidateRange(-1, 311)][int]$StartScanline = -1,
     [switch]$EventAccounting,
     [switch]$StartupGate,
     [ValidateSet("AppHost", "DotNet")][string]$LaunchMode = "AppHost",
@@ -215,7 +216,7 @@ function Test-HostRunReceipt(
     $statuses = @(
         "NOT_STARTED", "ERROR", "STARTUP_REFUSED", "PARTIAL", "PARTIAL_OUTPUT_CAP",
         "PARTIAL_OR_CAP_REACHED", "PARTIAL_UNSTABLE_BOUNDARY", "PARTIAL_NO_PROGRESS",
-        "BOUNDARY_FAILURE", "CAPTURED_UNQUALIFIED", "PARTIAL_ERROR"
+        "BOUNDARY_FAILURE", "CAPTURED_UNQUALIFIED", "PARTIAL_ERROR", "POSITIONING_FAILURE"
     )
     if ($Receipt.captureStatus -isnot [string] -or $statuses -notcontains $Receipt.captureStatus) {
         return [pscustomobject]@{ valid = $false; error = "captureStatus is absent or unknown"; cleanupFailed = $false; status = $Receipt.captureStatus; hostReturnCode = $Receipt.hostReturnCode }
@@ -336,6 +337,9 @@ function Invoke-BoundedTreeCleanup([Diagnostics.Process]$Process) {
     }
 }
 try {
+    if ($StartScanline -ge 0 -and $StopScanline -lt 0) {
+        throw "StartScanline requires StopScanline (positioning precedes a bounded observation window)."
+    }
     Assert-Hash $hostFull $HostSha256 "Host apphost"
     Assert-Hash $assembly $AssemblySha256 "Host assembly"
     Assert-Hash $deps $DepsSha256 "Host dependency manifest"
@@ -397,6 +401,7 @@ $captureArgs = @(
     "--capture", $coreFull, $CoreSha256, $Cpu, $fixtureFull, $FixtureSha256, $outputFull
 )
 if ($StopScanline -ge 0) { $captureArgs += @("--stop-scanline", [string]$StopScanline) }
+if ($StartScanline -ge 0) { $captureArgs += @("--start-scanline", [string]$StartScanline) }
 if ($EventAccounting) { $captureArgs += "--event-accounting" }
 if ($StartupGate) { $captureArgs += "--startup-gate" }
 $processArguments = if ($LaunchMode -eq "DotNet") { @($assembly) + $captureArgs } else { $captureArgs }
@@ -627,6 +632,7 @@ $result = if ($campaignMonitorError) { "CAMPAIGN_OUTPUT_MONITOR_FAILURE" }
     elseif ($processFailure) { "PROCESS_MONITOR_FAILURE" }
     elseif ($null -ne $receiptAssessment -and $receiptAssessment.valid -and $receiptAssessment.status -eq "STARTUP_REFUSED") { "STARTUP_REFUSAL" }
     elseif ($null -ne $receiptAssessment -and $receiptAssessment.valid -and $receiptAssessment.status -eq "BOUNDARY_FAILURE") { "BOUNDARY_REFUSAL" }
+    elseif ($null -ne $receiptAssessment -and $receiptAssessment.valid -and $receiptAssessment.status -eq "POSITIONING_FAILURE") { "POSITIONING_REFUSAL" }
     elseif ($null -ne $exitCode -and $exitCode -ne 0) { "PROCESS_EXITED_NONZERO" }
     elseif ($hostRunFileExists -and $null -eq $hostRun) { "MALFORMED_HOST_RUN_RECEIPT" }
     elseif (-not $hostRunFileExists -and $started) { "MISSING_HOST_RUN_RECEIPT" }
@@ -682,6 +688,7 @@ $receipt = [ordered]@{
         dotNet = if ($LaunchMode -eq "DotNet") { $dotnetFull } else { $null }
     }
     strictStartupGateRequested = [bool]$StartupGate
+    startScanlineRequested = if ($StartScanline -ge 0) { $StartScanline } else { $null }
     effectiveArguments = @($processArguments)
     stdout = [ordered]@{
         path = $stdoutPath; bytesObserved = if ($null -eq $stdoutDrain) { $null } else { $stdoutDrain.BytesObserved }
