@@ -43,19 +43,21 @@ internal static class Program
     private static int Main(string[] args)
     {
         int exitCode = 0;
-        bool captureRequested = TryParseCaptureArgs(args, out string? stopScanlineText, out bool eventAccounting, out bool startupReadback, out bool strictStartupGate);
+        bool captureRequested = TryParseCaptureArgs(args, out string? stopScanlineText, out string? startScanlineText, out bool eventAccounting, out bool startupReadback, out bool strictStartupGate);
         if (captureRequested) _capturePath = Path.GetFullPath(args[6]);
         try
         {
             if (args.Length == 1 && args[0] == "--self-test") exitCode = SelfTest();
             else if (args.Length == 3 && args[0] == "--validate-core") exitCode = ValidateCore(args[1], args[2]);
             else if (captureRequested) exitCode = Capture(args[1], args[2], args[3], args[4], args[5], args[6],
-                stopScanlineText is not null ? ParseStopScanline(stopScanlineText) : null, eventAccounting, startupReadback, strictStartupGate);
+                stopScanlineText is not null ? ParseStopScanline(stopScanlineText) : null, eventAccounting, startupReadback, strictStartupGate,
+                startScanlineText is not null ? ParseStartScanline(startScanlineText) : null);
             else
             {
                 Console.Error.WriteLine("Usage: MesenNativeCapture --self-test");
                 Console.Error.WriteLine("   or: MesenNativeCapture --validate-core <core.dll> <core-sha256>");
                 Console.Error.WriteLine("   or: MesenNativeCapture --capture <core.dll> <core-sha256> <NES|PCE> <fixture> <fixture-sha256> <output.json> [--stop-scanline <n>] [--event-accounting]");
+                Console.Error.WriteLine("       append --start-scanline <s> (requires --stop-scanline) to position at scanline s before the observation window");
                 Console.Error.WriteLine("       append --startup-readback to write an opt-in .startup-readback.json sidecar");
                 Console.Error.WriteLine("       append --startup-gate to refuse stepping unless startup evidence is eligible");
                 exitCode = 2;
@@ -174,6 +176,7 @@ internal static class Program
         WindowSelfTest();
         PceCpuAbiSelfTest();
         PceWindowSelfTest();
+        PositioningSelfTest();
         EventAccountingSelfTest();
         EventFrameIdentitySelfTest();
         StartupReadbackSelfTest();
@@ -208,7 +211,7 @@ internal static class Program
         Directory.Delete(Path.GetDirectoryName(temp)!, true);
         if (JsonBytes(new { data = new string('x', (int)MaximumOutputBytes) }).Length <= MaximumOutputBytes)
             throw new InvalidOperationException("Output quota negative fixture did not exceed the cap");
-        Console.WriteLine("SELF_TEST_PASS: ABI layouts, pre-step startup gate/refusal, startup marker qualification and digest binding, identity rejection, lifecycle stop reasons, DMA JSON round-trip, partial metadata/output cap, CPU/bounds, export absence, incomplete copy, profiler capacity, atomic publication and overwrite refusal");
+        Console.WriteLine("SELF_TEST_PASS: ABI layouts, capture-start positioning gates, pre-step startup gate/refusal, startup marker qualification and digest binding, identity rejection, lifecycle stop reasons, DMA JSON round-trip, partial metadata/output cap, CPU/bounds, export absence, incomplete copy, profiler capacity, atomic publication and overwrite refusal");
         return 0;
     }
 
@@ -266,11 +269,17 @@ internal static class Program
         return 0;
     }
 
-    private static int Capture(string corePath, string expectedCoreHash, string cpuName, string fixturePath, string expectedFixtureHash, string outputPath, int? stopScanline = null, bool eventAccounting = false, bool startupReadback = false, bool strictStartupGate = false)
+    private static int Capture(string corePath, string expectedCoreHash, string cpuName, string fixturePath, string expectedFixtureHash, string outputPath, int? stopScanline = null, bool eventAccounting = false, bool startupReadback = false, bool strictStartupGate = false, int? startScanline = null)
     {
         AbiLayout.Verify();
         CpuType cpu = ParseCpu(cpuName);
         ValidateBounds(1);
+        if (startScanline is not null)
+        {
+            // Positioning is only meaningful as the prefix of a bounded observation window; refuse before any staging.
+            if (stopScanline is null) throw new ArgumentException("--start-scanline requires --stop-scanline");
+            ValidateStopScanlineRequest(startScanline.Value);
+        }
         if (stopScanline is not null)
         {
             ValidateStopScanlineRequest(stopScanline.Value);
@@ -435,6 +444,48 @@ internal static class Program
                 Console.Error.WriteLine($"startup-refused eligibility={partial.startupGateDisposition} output={output}.partial.json");
                 return _captureExitCode;
             }
+            if (startScanline is not null)
+            {
+                // Positioning precedes the observation interval. It is a separate step with its own plan and end gates;
+                // partial.start becomes the positioned boundary only after the positioning end gate passes. The debugger
+                // event list is NOT cleared: rows created during positioning since the last StartFrame clear stay retained
+                // and are pre-interval by raster position, which the receipt boundaries let a consumer classify.
+                var positioning = new PositioningEvidence
+                {
+                    requestedStartScanline = startScanline.Value,
+                    requestedStopScanline = stopScanline!.Value,
+                    counterTransitionScanline = CounterTransitionScanline(cpu),
+                    startupBoundary = partial.start
+                };
+                partial.positioning = positioning;
+                partial.startupBoundary = partial.start;
+                string? positioningPlanFailure = CheckPositioningPlan(partial.start, startScanline.Value, stopScanline.Value, cpu);
+                if (positioningPlanFailure is not null)
+                {
+                    positioning.outcome = "POSITIONING_REFUSED";
+                    positioning.failureReason = positioningPlanFailure;
+                    throw new InvalidOperationException("Positioning refused before stepping: " + positioningPlanFailure);
+                }
+                inbox.Clear();
+                positioning.steps.Add(new WindowStep { stepType = "SpecificScanline", stepTypeCode = SpecificScanlineStep, count = startScanline.Value });
+                positioning.stepRequested = true;
+                Native.Step(cpu, checked((uint)startScanline.Value), SpecificScanlineStep);
+                BreakNotice? positioned = inbox.Wait(BreakTimeout);
+                positioning.steps[^1].completionReason = positioned?.Source.ToString() ?? "TIMEOUT";
+                RequireStopNotice(positioned, BreakSource.PpuStep, Native.IsExecutionStopped());
+                positioning.observedBoundary = ObserveBoundary(cpu);
+                string? positioningEndFailure = CheckPositioningEnd(partial.start, positioning.observedBoundary, startScanline.Value, cpu);
+                if (positioningEndFailure is not null)
+                {
+                    positioning.outcome = "POSITIONING_FAILURE";
+                    positioning.failureReason = positioningEndFailure;
+                    throw new InvalidOperationException("Positioning end gate failed: " + positioningEndFailure);
+                }
+                positioning.frameIdentityDelta = unchecked(positioning.observedBoundary.frameIdentity - partial.start!.frameIdentity);
+                positioning.crossedRasterWrap = CrossedRasterWrap(partial.start, positioning.observedBoundary);
+                positioning.outcome = "POSITIONED";
+                partial.start = positioning.observedBoundary;
+            }
             Native.ResetProfiler(cpu);
             inbox.Clear();
             CaptureWindowEvidence? window = null;
@@ -550,7 +601,7 @@ internal static class Program
                 window.end = partial.end;
                 window.failureReason = CheckWindowEnd(partial.start, partial.end, window.targetScanline, cpu);
                 window.outcome = ClassifyWindow(window.failureReason, copied);
-                partial.coverageNote = "Capture window: one SpecificScanline step inside a single frame; events present are those since the last scanline -1 StartFrame clear. Not proof of full-frame or semantic completeness.";
+                partial.coverageNote = WindowCoverageNote(cpu, partial.positioning is not null);
                 if (window.failureReason is not null && partial.status == "CAPTURED_UNQUALIFIED") partial.status = "BOUNDARY_FAILURE";
             }
 
@@ -608,6 +659,7 @@ internal static class Program
                 return _captureExitCode;
             }
             partial.status = "PARTIAL_ERROR";
+            ApplyPositioningFailure(partial, ex);
             partial.error = ex.GetType().Name + ": " + ex.Message;
             _captureStatus = partial.status;
             _captureError = partial.error;
@@ -621,7 +673,9 @@ internal static class Program
                     if (startupEvidence is not null)
                         WriteAtomic(output + ".startup-readback.json",
                             StartupReadback.Serialize(StartupReadback.BindCapture(startupEvidence, Hash(json),
-                                partial.stepRequested ? "PARTIAL_CAPTURE_OUTPUT_BOUND_AFTER_STEP" : "PARTIAL_OUTPUT_BOUND_NO_STEP")));
+                                partial.stepRequested ? "PARTIAL_CAPTURE_OUTPUT_BOUND_AFTER_STEP"
+                                : partial.positioning?.stepRequested == true ? "PARTIAL_OUTPUT_BOUND_AFTER_POSITIONING_STEP"
+                                : "PARTIAL_OUTPUT_BOUND_NO_STEP")));
                 }
                 _captureStatus = partial.status;
             }
@@ -922,14 +976,18 @@ internal static class Program
     private const byte SentinelPattern = 0xA5;
 
     // Accepts each optional flag at most once. --startup-gate implies readback.
-    private static bool TryParseCaptureArgs(string[] args, out string? stopScanlineText, out bool eventAccounting, out bool startupReadback, out bool strictStartupGate)
+    private static bool TryParseCaptureArgs(string[] args, out string? stopScanlineText, out bool eventAccounting, out bool startupReadback, out bool strictStartupGate) =>
+        TryParseCaptureArgs(args, out stopScanlineText, out _, out eventAccounting, out startupReadback, out strictStartupGate);
+
+    private static bool TryParseCaptureArgs(string[] args, out string? stopScanlineText, out string? startScanlineText, out bool eventAccounting, out bool startupReadback, out bool strictStartupGate)
     {
-        stopScanlineText = null; eventAccounting = false; startupReadback = false; strictStartupGate = false;
+        stopScanlineText = null; startScanlineText = null; eventAccounting = false; startupReadback = false; strictStartupGate = false;
         if (args.Length < 7 || args[0] != "--capture") return false;
         int i = 7;
         while (i < args.Length)
         {
             if (args[i] == "--stop-scanline" && stopScanlineText is null && i + 1 < args.Length) { stopScanlineText = args[i + 1]; i += 2; }
+            else if (args[i] == "--start-scanline" && startScanlineText is null && i + 1 < args.Length) { startScanlineText = args[i + 1]; i += 2; }
             else if (args[i] == "--event-accounting" && !eventAccounting) { eventAccounting = true; i++; }
             else if (args[i] == "--startup-readback" && !startupReadback) { startupReadback = true; i++; }
             else if (args[i] == "--startup-gate" && !strictStartupGate) { strictStartupGate = true; startupReadback = true; i++; }
@@ -1024,6 +1082,178 @@ internal static class Program
     private static void ValidateStopScanlineRequest(int scanline)
     {
         if (scanline < 0 || scanline > MaximumStopScanline) throw new ArgumentOutOfRangeException(nameof(scanline));
+    }
+
+    private static int ParseStartScanline(string value)
+    {
+        if (!int.TryParse(value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int n))
+            throw new ArgumentException("--start-scanline must be a non-negative decimal integer");
+        return n;
+    }
+
+    // Scanline at which the role's hardware frame counter (the receipt frameIdentity source) changes.
+    // NES: NesPpu increments _frameCount at scanline 240 cycle 0 (after SendFrame). PCE: PceVdc increments FrameCount on entering 256.
+    // The debugger event list is cleared elsewhere (NES: StartFrame at pre-render -1; PCE: StartFrame on the wrap to scanline 0).
+    private static int CounterTransitionScanline(CpuType cpu) => cpu == CpuType.Pce ? 256 : 240;
+
+    private static int ConservativeLastScanline(Boundary b, CpuType cpu)
+    {
+        int last = b.timingFirstScanline + (int)b.timingScanlineCount - 1;
+        return cpu == CpuType.Pce ? Math.Min(last, PceConservativeLastScanline) : last;
+    }
+
+    // Positioning plan gate (positioned windows only; legacy windows keep CheckWindowPlan unchanged). Pure; unit-testable.
+    private static string? CheckPositioningPlan(Boundary? startup, int start, int stop, CpuType cpu)
+    {
+        if (cpu != CpuType.Nes && cpu != CpuType.Pce) return "unsupported CPU for positioning";
+        if (startup is null || !startup.rasterPhaseKnown || startup.currentScanline is null || startup.currentHorizontalClock is null) return "startup raster phase unknown";
+        if (!startup.masterClockStableDuringObservation) return "startup observation unstable";
+        int last = ConservativeLastScanline(startup, cpu);
+        int transition = CounterTransitionScanline(cpu);
+        if (start < 0) return "start scanline negative";
+        if (start > last) return $"start scanline {start} beyond last scanline {last}";
+        if (start == transition) return $"start scanline {start} is the frame-counter transition line (ambiguous frame identity)";
+        if (stop <= start) return "stop scanline not after start scanline (window would cross the raster wrap)";
+        if (stop > last) return $"stop scanline {stop} beyond last scanline {last}";
+        if (start < transition && stop >= transition) return $"window {start}->{stop} spans the frame-counter transition at {transition}";
+        return null;
+    }
+
+    // Positioning end gate: the SpecificScanline positioning step must stop at cycle/HClock ~0 of the requested line within one frame.
+    private static string? CheckPositioningEnd(Boundary? startup, Boundary? positioned, int start, CpuType cpu)
+    {
+        if (startup is null || positioned is null || !positioned.rasterPhaseKnown || positioned.currentScanline is null || positioned.currentHorizontalClock is null) return "positioned raster phase unknown";
+        if (!positioned.masterClockStableDuringObservation) return "positioned observation unstable";
+        if (positioned.currentScanline.Value != start) return $"positioned scanline {positioned.currentScanline.Value} != requested {start}";
+        uint maxClock = cpu == CpuType.Pce ? PceMaxEndHClock : 2;
+        if (positioned.currentHorizontalClock.Value > maxClock) return $"positioned clock {positioned.currentHorizontalClock.Value} not at scanline start";
+        if (positioned.actualCpuCycleCount <= startup.actualCpuCycleCount) return "no CPU progress during positioning";
+        uint delta = unchecked(positioned.frameIdentity - startup.frameIdentity);
+        if (delta > 1) return $"frame identity advanced by {delta} during positioning (more than one frame)";
+        if (cpu == CpuType.Pce)
+        {
+            if (positioned.masterClock <= startup.masterClock) return "no master clock progress during positioning";
+            ulong dMaster = positioned.masterClock - startup.masterClock;
+            if (dMaster > ((ulong)startup.timingScanlineCount + 1) * PceClockPerScanline) return "master clock delta exceeds one-frame positioning bound";
+            if (positioned.actualCpuCycleCount - startup.actualCpuCycleCount > dMaster) return "CPU cycle delta exceeds master clock delta";
+        }
+        else
+        {
+            ulong maxCpu = ((ulong)startup.timingScanlineCount + 1) * startup.timingCyclesPerScanline / 3 + 4;
+            if (positioned.actualCpuCycleCount - startup.actualCpuCycleCount > maxCpu) return "CPU cycle delta exceeds one-frame positioning bound";
+        }
+        return null;
+    }
+
+    // True when positioning passed through the raster wrap (debugger StartFrame clear point) to reach the requested line.
+    private static bool CrossedRasterWrap(Boundary startup, Boundary positioned) =>
+        positioned.currentScanline < startup.currentScanline ||
+        (positioned.currentScanline == startup.currentScanline && positioned.currentHorizontalClock <= startup.currentHorizontalClock);
+
+    // Timeout, wrong stop reason, refused plan or failed end gate during positioning: fail closed. No observation step was
+    // requested; the top-level start stays the startup boundary and is never presented as a positioned observation start.
+    private static void ApplyPositioningFailure(CaptureDocument partial, Exception ex)
+    {
+        if (partial.positioning is null || partial.positioning.outcome == "POSITIONED") return;
+        if (partial.positioning.outcome == "NOT_EVALUATED") partial.positioning.outcome = "POSITIONING_FAILURE";
+        partial.positioning.failureReason ??= ex.GetType().Name + ": " + ex.Message;
+        partial.status = "POSITIONING_FAILURE";
+    }
+
+    private static void PositioningSelfTest()
+    {
+        void Expect(string? actual, bool shouldFail, string label)
+        {
+            if ((actual is not null) != shouldFail) throw new InvalidOperationException("Positioning check wrong: " + label + " -> " + (actual ?? "null"));
+        }
+        const CpuType P = CpuType.Pce, N = CpuType.Nes;
+        // Startup Pause boundaries as observed: PCE 256:18, NES 240:12.
+        ulong m0 = 10_000_000, c0 = 1000;
+        Boundary ps = PB(256, 18, c0, m0, frame: 15);
+        Boundary ns = WB(240, 12);
+        // Plan
+        Expect(CheckPositioningPlan(ps, 240, 250, P), false, "PCE 240->250 from 256:18");
+        Expect(CheckPositioningPlan(ps, 257, 261, P), false, "PCE window after transition");
+        Expect(CheckPositioningPlan(ps, 256, 260, P), true, "PCE start on counter transition");
+        Expect(CheckPositioningPlan(ps, 250, 258, P), true, "PCE window spans transition 256");
+        Expect(CheckPositioningPlan(ps, 250, 256, P), true, "PCE stop on transition (counter changes at stop boundary)");
+        Expect(CheckPositioningPlan(ps, 262, 263, P), true, "PCE start beyond conservative last");
+        Expect(CheckPositioningPlan(ps, 240, 262, P), true, "PCE stop beyond conservative last");
+        Expect(CheckPositioningPlan(ps, 250, 250, P), true, "stop equals start");
+        Expect(CheckPositioningPlan(ps, 250, 240, P), true, "stop before start (raster wrap inside window)");
+        Expect(CheckPositioningPlan(PB(null, null, c0, m0), 240, 250, P), true, "unknown startup");
+        Expect(CheckPositioningPlan(PB(256, 18, c0, m0, stable: false), 240, 250, P), true, "unstable startup");
+        Expect(CheckPositioningPlan(ps, 240, 250, CpuType.Snes), true, "unsupported CPU");
+        Expect(CheckPositioningPlan(ns, 245, 250, N), false, "NES 245->250 from 240:12");
+        Expect(CheckPositioningPlan(ns, 20, 100, N), false, "NES next-frame visible window");
+        Expect(CheckPositioningPlan(ns, 240, 250, N), true, "NES start on counter transition");
+        Expect(CheckPositioningPlan(ns, 230, 245, N), true, "NES window spans transition 240");
+        Expect(CheckPositioningPlan(ns, 250, 261, N), true, "NES stop beyond last 260");
+        Expect(CheckPositioningPlan(ns, 261, 262, N), true, "NES start beyond last 260");
+        // End
+        ulong toNext240 = (263 - 256 + 240) * 1365UL - 18;  // 256:18 -> next-frame 240:0 crosses the raster wrap, not 256
+        Boundary p240 = PB(240, 0, c0 + 50_000, m0 + toNext240, frame: 15);
+        Expect(CheckPositioningEnd(ps, p240, 240, P), false, "PCE positioned at 240 same epoch");
+        Expect(CheckPositioningEnd(ps, PB(240, 0, c0 + 50_000, m0 + toNext240, frame: 16), 240, P), false, "PCE frame delta 1 tolerated");
+        Expect(CheckPositioningEnd(ps, PB(240, 0, c0 + 50_000, m0 + toNext240, frame: 17), 240, P), true, "PCE frame delta 2");
+        Expect(CheckPositioningEnd(ps, PB(240, 0, c0 + 50_000, m0 + toNext240, frame: 14), 240, P), true, "PCE frame identity went backwards");
+        Expect(CheckPositioningEnd(ps, PB(241, 0, c0 + 50_000, m0 + toNext240 + 1365), 240, P), true, "wrong positioned scanline");
+        Expect(CheckPositioningEnd(ps, PB(240, 13, c0 + 50_000, m0 + toNext240 + 13, frame: 15), 240, P), true, "PCE HClock beyond slack");
+        Expect(CheckPositioningEnd(ps, PB(240, 0, c0, m0 + toNext240, frame: 15), 240, P), true, "no CPU progress");
+        Expect(CheckPositioningEnd(ps, PB(240, 0, c0 + 5, m0, frame: 15), 240, P), true, "no master progress");
+        Expect(CheckPositioningEnd(ps, PB(240, 0, c0 + 50, m0 + 265 * 1365UL, frame: 15), 240, P), true, "master over one-frame bound");
+        Expect(CheckPositioningEnd(ps, PB(240, 0, c0 + 1_000_000_000, m0 + toNext240, frame: 15), 240, P), true, "CPU over master delta");
+        Expect(CheckPositioningEnd(ps, PB(240, 0, c0 + 50_000, m0 + toNext240, frame: 15, stable: false), 240, P), true, "unstable positioned");
+        Expect(CheckPositioningEnd(ps, PB(null, null, c0 + 1, m0 + 1), 240, P), true, "positioned unknown");
+        Expect(CheckPositioningEnd(ns, WB(245, 0, 1000 + 570), 245, N), false, "NES positioned at 245");
+        Expect(CheckPositioningEnd(ns, WB(245, 3, 1000 + 570), 245, N), true, "NES cycle beyond slack");
+        Expect(CheckPositioningEnd(ns, WB(245, 0, 1000 + 40_000), 245, N), true, "NES CPU over one-frame bound");
+        // Frame identity counter wrap: unchecked delta 0xFFFFFFFF -> 0 is +1.
+        Expect(CheckPositioningEnd(PB(256, 18, c0, m0, frame: uint.MaxValue), PB(240, 0, c0 + 50_000, m0 + toNext240, frame: 0), 240, P), false, "frame identity counter wrap is +1");
+        // Raster-wrap classification.
+        if (!CrossedRasterWrap(ps, p240)) throw new InvalidOperationException("PCE 256->240 must record crossedRasterWrap");
+        if (CrossedRasterWrap(ns, WB(245, 0))) throw new InvalidOperationException("NES 240->245 must not record crossedRasterWrap");
+        if (!CrossedRasterWrap(ns, WB(240, 0))) throw new InvalidOperationException("same line at earlier clock is a full wrap");
+        // A positioned window then passes the unchanged observation gates from the positioned start.
+        Expect(CheckWindowPlan(p240, 250, P), false, "observation plan from positioned 240");
+        Expect(CheckWindowEnd(p240, PB(250, 0, c0 + 50_000 + 9000, m0 + toNext240 + 10 * 1365, frame: 15), 250, P), false, "observation end 250 same epoch");
+        // Fail-closed status mapping.
+        var doc = new CaptureDocument { status = "PARTIAL_ERROR", positioning = new PositioningEvidence() };
+        ApplyPositioningFailure(doc, new TimeoutException("no stop"));
+        if (doc.status != "POSITIONING_FAILURE" || doc.positioning.outcome != "POSITIONING_FAILURE" || doc.positioning.failureReason is null)
+            throw new InvalidOperationException("Positioning timeout must fail closed as POSITIONING_FAILURE");
+        var refused = new CaptureDocument { status = "PARTIAL_ERROR", positioning = new PositioningEvidence { outcome = "POSITIONING_REFUSED", failureReason = "r" } };
+        ApplyPositioningFailure(refused, new InvalidOperationException("x"));
+        if (refused.status != "POSITIONING_FAILURE" || refused.positioning.outcome != "POSITIONING_REFUSED" || refused.positioning.failureReason != "r")
+            throw new InvalidOperationException("Refused positioning must keep its specific outcome and reason");
+        var observed = new CaptureDocument { status = "PARTIAL_ERROR", positioning = new PositioningEvidence { outcome = "POSITIONED" } };
+        ApplyPositioningFailure(observed, new InvalidOperationException("observation failed"));
+        if (observed.status != "PARTIAL_ERROR") throw new InvalidOperationException("Observation-phase failure after positioning must not be relabelled");
+        var legacy = new CaptureDocument { status = "PARTIAL_ERROR" };
+        ApplyPositioningFailure(legacy, new InvalidOperationException("x"));
+        if (legacy.status != "PARTIAL_ERROR") throw new InvalidOperationException("Legacy failure status changed");
+        // Coverage note is role-specific and no longer claims a scanline -1 clear for PCE.
+        string pn = WindowCoverageNote(P, false), nn = WindowCoverageNote(N, false), pp = WindowCoverageNote(P, true);
+        if (pn.Contains("scanline -1", StringComparison.Ordinal) || !pn.Contains("scanline 0", StringComparison.Ordinal) || !pn.Contains("256", StringComparison.Ordinal))
+            throw new InvalidOperationException("PCE coverage note wrong");
+        if (!nn.Contains("scanline -1", StringComparison.Ordinal) || !nn.Contains("240", StringComparison.Ordinal))
+            throw new InvalidOperationException("NES coverage note wrong");
+        if (!pp.Contains("positioning", StringComparison.Ordinal) || pn.Contains("positioning", StringComparison.Ordinal))
+            throw new InvalidOperationException("Positioning coverage addition wrong");
+        // Positioned windows go through the same capture-level validation as the stop scanline.
+        Rejects(() => ValidateStopScanlineRequest(312), "oversized start scanline");
+    }
+
+    private static string WindowCoverageNote(CpuType cpu, bool positioned)
+    {
+        string role = cpu == CpuType.Pce
+            ? "PCE: the debugger event list is cleared at StartFrame when the VDC wraps to scanline 0; the VDC FrameCount (frameIdentity) increments on entering scanline 256."
+            : "NES: the debugger event list is cleared at StartFrame on pre-render scanline -1; the PPU _frameCount (frameIdentity) increments at scanline 240 cycle 0.";
+        string note = "Capture window: one SpecificScanline observation step inside a single frame. " + role +
+            " Retained rows are those since the last StartFrame clear and may precede the observation start boundary; interval membership must be classified against the start/end boundaries.";
+        if (positioned)
+            note += " A separate positioning step preceded observation (see positioning); positioning-era rows since the last clear are retained, not removed, and are not interval members. The profiler was reset after positioning.";
+        return note + " Not proof of full-frame or semantic completeness.";
     }
 
     // Returns null when the plan is acceptable, otherwise a fail-closed reason. Pure; unit-testable.
@@ -1141,6 +1371,23 @@ internal static class Program
         P([.. b, "--event-accounting", "--event-accounting"], false, null, false, false, false, "duplicate");
         P([.. b, "--startup-gate", "--startup-gate"], false, null, false, false, false, "duplicate strict gate");
         P([.. b, "--bogus"], false, null, false, false, false, "unknown flag");
+        P([.. b, "--start-scanline", "240", "--stop-scanline", "250"], true, "250", false, false, false, "legacy 5-out parse tolerates start");
+        void PS(string[] a, bool ok, string? stop, string? start, string label)
+        {
+            bool r = TryParseCaptureArgs(a, out string? s, out string? st, out _, out _, out _);
+            if (r != ok || (ok && (s != stop || st != start))) throw new InvalidOperationException("Start-scanline arg parsing wrong: " + label);
+        }
+        PS(b, true, null, null, "legacy: no start");
+        PS([.. b, "--stop-scanline", "250"], true, "250", null, "legacy stop: no start");
+        PS([.. b, "--start-scanline", "240", "--stop-scanline", "250"], true, "250", "240", "start then stop");
+        PS([.. b, "--stop-scanline", "250", "--start-scanline", "240", "--event-accounting"], true, "250", "240", "stop then start");
+        PS([.. b, "--start-scanline"], false, null, null, "start missing value");
+        PS([.. b, "--start-scanline", "1", "--start-scanline", "2", "--stop-scanline", "250"], false, null, null, "duplicate start");
+        Rejects(() => ParseStartScanline("-1"), "signed start scanline text");
+        Rejects(() => ParseStartScanline("x"), "non-numeric start scanline");
+        if (JsonSerializer.Serialize(new CaptureDocument()).Contains("positioning", StringComparison.Ordinal) ||
+            JsonSerializer.Serialize(new CaptureDocument()).Contains("startupBoundary", StringComparison.Ordinal))
+            throw new InvalidOperationException("positioning/startupBoundary must be omitted when positioning is not requested");
         if (JsonSerializer.Serialize(new CaptureDocument()).Contains("eventAccounting", StringComparison.Ordinal))
             throw new InvalidOperationException("eventAccounting must be omitted when disabled");
     }
@@ -1556,6 +1803,10 @@ internal static class Program
         public Boundary? start { get; set; }
         public Boundary? end { get; set; }
         public Boundary? after { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public Boundary? startupBoundary { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public PositioningEvidence? positioning { get; set; }
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         public CaptureWindowEvidence? captureWindow { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -1621,6 +1872,26 @@ internal static class Program
         public Boundary? end { get; set; }
         public string outcome { get; set; } = "NOT_EVALUATED";
         public string? failureReason { get; set; }
+    }
+
+    // Positioning precedes, and is not part of, the observation interval. start (top level) is the positioned boundary only when
+    // outcome == POSITIONED; startupBoundary is the startup Pause boundary.
+    private sealed class PositioningEvidence
+    {
+        public string schema { get; set; } = "capture-positioning/1";
+        public int requestedStartScanline { get; set; }
+        public int requestedStopScanline { get; set; }
+        public int counterTransitionScanline { get; set; }
+        public Boundary? startupBoundary { get; set; }
+        public bool stepRequested { get; set; }
+        public List<WindowStep> steps { get; set; } = [];
+        public Boundary? observedBoundary { get; set; }
+        public uint? frameIdentityDelta { get; set; }
+        public bool? crossedRasterWrap { get; set; }
+        public string outcome { get; set; } = "NOT_EVALUATED";
+        public string? failureReason { get; set; }
+        public string eventRetention { get; set; } =
+            "The debugger event list is never cleared by the producer. Positioning-era rows created since the last StartFrame clear remain in the retained list and are not members of the observation interval.";
     }
 
     private sealed record Boundary(

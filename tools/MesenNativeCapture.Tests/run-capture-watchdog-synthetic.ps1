@@ -184,7 +184,7 @@ $coreHash = Get-Sha256 $core
 function Invoke-SyntheticCase(
     [string]$Name, [string]$Mode, [switch]$StartupGate,
     [int]$TimeoutSeconds = 10, [switch]$WrongCoreHash, [string]$HostPath = $hostExe,
-    [ValidateSet("NES", "PCE")][string]$Cpu = "NES", [int]$Scanline = 250
+    [ValidateSet("NES", "PCE")][string]$Cpu = "NES", [int]$Scanline = 250, [int]$StartScanline = -1
 ) {
     $case = Join-Path $fixtureRoot $Name
     New-Item -ItemType Directory -Path $case | Out-Null
@@ -216,6 +216,7 @@ function Invoke-SyntheticCase(
         "-TimeoutSeconds", "$TimeoutSeconds", "-StopScanline", "$Scanline", "-EventAccounting"
     )
     if ($StartupGate) { $childArgs += "-StartupGate" }
+    if ($StartScanline -ge 0) { $childArgs += @("-StartScanline", "$StartScanline") }
     $wrapperOutput = @(& $pwsh @childArgs 2>&1)
     $processExit = $LASTEXITCODE
     Set-Content -LiteralPath $wrapperLog -Value ($wrapperOutput -join [Environment]::NewLine)
@@ -348,6 +349,17 @@ $results.Add("startup refusal: PASS")
 $case = Invoke-SyntheticCase "boundary-refusal" "boundary"
 Assert ($case.Result -eq "BOUNDARY_REFUSAL") "Boundary refusal is distinct"
 $results.Add("boundary refusal: PASS")
+$case = Invoke-SyntheticCase "legacy-no-start" "success" -StartupGate -Cpu PCE -Scanline 260
+Assert ($case.Result -eq "SUCCESSFUL_PROCESS_EXIT" -and $case.Args -notcontains "--start-scanline" -and $null -eq $case.Receipt.startScanlineRequested) "Legacy window passes no start and records none"
+$case = Invoke-SyntheticCase "pce-positioned-window" "success" -StartupGate -Cpu PCE -Scanline 250 -StartScanline 240
+$si = [array]::IndexOf([string[]]$case.Args, "--start-scanline")
+Assert ($case.Result -eq "SUCCESSFUL_PROCESS_EXIT" -and $si -gt 0 -and $case.Args[$si + 1] -eq "240" -and $case.Args[7] -eq "--stop-scanline" -and $case.Args[8] -eq "250" -and @($case.Args | Where-Object { $_ -eq "--start-scanline" }).Count -eq 1) "Positioned start forwarded exactly once with stop"
+Assert ($case.Receipt.startScanlineRequested -eq 240) "Watchdog receipt records requested start"
+$case = Invoke-SyntheticCase "positioning-failure" "positioning" -Cpu PCE -Scanline 250 -StartScanline 240
+Assert ($case.Result -eq "POSITIONING_REFUSAL" -and (Test-Path ($case.Output + ".partial.json"))) "Positioning failure is distinct and preserves partial evidence"
+$case = Invoke-SyntheticCase "start-without-stop" "success" -Scanline -1 -StartScanline 240
+Assert ($case.Result -eq "PREFLIGHT_REFUSAL" -and -not $case.Receipt.started -and $case.LaunchCount -eq 0) "Start without stop refuses before child launch"
+$results.Add("capture-start positioning propagation and refusals: PASS")
 $case = Invoke-SyntheticCase "missing-receipt" "missing"
 Assert ($case.Result -eq "MISSING_HOST_RUN_RECEIPT") "Missing host receipt is distinct"
 $results.Add("missing receipt: PASS")

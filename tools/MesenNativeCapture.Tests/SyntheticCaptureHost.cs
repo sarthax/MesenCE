@@ -125,16 +125,17 @@ internal static class SyntheticCaptureHost
             File.WriteAllText(output + ".startup-readback.json", "{\"readinessDisposition\":\"ambiguous\"}");
         }
         if (mode == "boundary") File.WriteAllText(output + ".partial.json", "{\"status\":\"BOUNDARY_FAILURE\"}");
+        if (mode == "positioning") File.WriteAllText(output + ".partial.json", "{\"status\":\"POSITIONING_FAILURE\",\"positioning\":{\"outcome\":\"POSITIONING_FAILURE\"}}");
         if (mode == "malformed") File.WriteAllText(output + ".host-run.json", "{");
         else if (mode == "structurally-invalid") File.WriteAllText(output + ".host-run.json", "{\"captureStatus\":\"CAPTURED_UNQUALIFIED\"}");
         else if (mode == "missingcapture") WriteRunReceipt(output, "CAPTURED_UNQUALIFIED", 0, "PASS");
         else if (mode != "missing" && mode != "timeout")
         {
             string status = mode == "startup" ? "STARTUP_REFUSED" :
-                mode == "boundary" ? "BOUNDARY_FAILURE" : "CAPTURED_UNQUALIFIED";
-            WriteRunReceipt(output, status, mode == "nonzero" ? 17 : mode == "startup" || mode == "boundary" ? 3 : 0,
+                mode == "boundary" ? "BOUNDARY_FAILURE" : mode == "positioning" ? "POSITIONING_FAILURE" : "CAPTURED_UNQUALIFIED";
+            WriteRunReceipt(output, status, mode == "nonzero" ? 17 : mode == "startup" || mode == "boundary" || mode == "positioning" ? 3 : 0,
                 mode == "cleanupfailed" ? "FAILED" : "PASS", mode == "receiptsentinel");
         }
-        return mode == "nonzero" ? 17 : mode == "startup" || mode == "boundary" ? 3 : 0;
+        return mode == "nonzero" ? 17 : mode == "startup" || mode == "boundary" || mode == "positioning" ? 3 : 0;
     }
 }
