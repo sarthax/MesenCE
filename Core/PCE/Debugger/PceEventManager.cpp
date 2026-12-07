@@ -41,6 +41,8 @@ void PceEventManager::AddEvent(DebugEventType type, MemoryOperationInfo& operati
 	evt.Operation = operation;
 	evt.Scanline = (int16_t)_vdc->GetScanline();
 	evt.Cycle = _vdc->GetHClock();
+	evt.EventFrameIdentity = _vdc->GetState().FrameCount;
+	evt.FrameIdentityStatus = DebugEventInfo::EventFrameIdentityStatus::Measured;
 	evt.BreakpointId = breakpointId;
 	evt.DmaChannel = -1;
 	evt.ProgramCounter = _debugger->GetProgramCounter(CpuType::Pce, true);
@@ -66,6 +68,8 @@ void PceEventManager::AddEvent(DebugEventType type)
 	evt.Type = type;
 	evt.Scanline = _vdc->GetScanline();
 	evt.Cycle = _vdc->GetHClock();
+	evt.EventFrameIdentity = _vdc->GetState().FrameCount;
+	evt.FrameIdentityStatus = DebugEventInfo::EventFrameIdentityStatus::Measured;
 	evt.BreakpointId = -1;
 	evt.DmaChannel = -1;
 	evt.ProgramCounter = _cpu->GetState().PC;

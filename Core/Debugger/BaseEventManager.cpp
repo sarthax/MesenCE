@@ -70,6 +70,17 @@ void BaseEventManager::GetEvents(DebugEventInfo* eventArray, uint32_t& maxEventC
 	maxEventCount = eventCount;
 }
 
+void BaseEventManager::GetLegacyEvents(LegacyDebugEventInfo* eventArray, uint32_t& maxEventCount)
+{
+	auto lock = _lock.AcquireSafe();
+	uint32_t eventCount = std::min(maxEventCount, (uint32_t)_sentEvents.size());
+	for(uint32_t i = 0; i < eventCount; i++) {
+		_sentEvents[i].Color = GetEventConfig(_sentEvents[i]).Color;
+		eventArray[i] = ToLegacyDebugEventInfo(_sentEvents[i]);
+	}
+	maxEventCount = eventCount;
+}
+
 uint32_t BaseEventManager::GetEventCount()
 {
 	auto lock = _lock.AcquireSafe();
